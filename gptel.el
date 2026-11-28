@@ -2628,14 +2628,17 @@ USE-MINIBUFFER is non-nil)."
 TOOL-CALL is the plist describing the call, see
 `gptel--tool-call-mark-start'; it is nil when gptel cannot find the
 call.  The string is empty when the duration is not wanted, see
-`gptel-tool-result-duration', or not known."
+`gptel-tool-result-duration', when it is not known, or when the
+call finished before the indicator would have shown it at all, see
+`gptel--tool-progress-duration-minimum'."
   (let ((started (plist-get tool-call :started))
         (finished (plist-get tool-call :finished)))
     (when (and gptel-tool-result-duration
                (numberp started)
                (numberp finished))
-      (format " %s" (gptel--tool-progress-duration
-                     (max 0 (- finished started)))))))
+      (let ((elapsed (max 0 (- finished started))))
+        (when (>= elapsed (gptel--tool-progress-duration-minimum))
+          (format " %s" (gptel--tool-progress-duration elapsed)))))))
 
 (defun gptel--display-tool-results (tool-results info)
   "Insert TOOL-RESULTS into buffer.
@@ -2805,13 +2808,18 @@ See also `gptel-tool-progress-refresh-interval' and
   :type 'boolean
   :group 'gptel)
 
-(defcustom gptel-tool-progress-refresh-interval 0.5
+(defcustom gptel-tool-progress-refresh-interval 1
   "Seconds between refreshes of the running tool indicator.
 
 While an asynchronous tool runs, Emacs is idle and this timer
-updates the elapsed time shown for it.  A synchronous tool that
-blocks Emacs cannot be updated while it runs: the indicator then
-shows the time the call started and stands still.
+updates the elapsed time shown for it.  The time is shown in whole
+seconds, so making this shorter than a second gains nothing; make it
+longer if you would rather not have the indicator tick.
+
+A call that finishes within one refresh is not reported with a
+duration in its result block either, see
+`gptel-tool-result-duration': its call was never drawn running, and
+the whole-second count would read \"0s\".
 
 Set this to nil to disable the timer.  The indicator is still
 shown and updated whenever a tool call starts or finishes, and it
@@ -2825,9 +2833,12 @@ then shows the elapsed time without ticking."
 
 When non-nil, the block gptel inserts after a tool call -- the
 `#+begin_tool' header in Org buffers, or the fenced block
-elsewhere -- ends with the call's duration, like
+elsewhere -- ends with the call's duration, in whole seconds, like
 
-    #+begin_tool (Bash :command \"npm test\") 12.4s
+    #+begin_tool (Bash :command \"npm test\") 12s
+
+Calls that took less than `gptel-tool-progress-refresh-interval'
+get no duration at all, since the time would read \"0s\".
 
 gptel strips these header lines before sending the buffer to the
 LLM, see `gptel-org--strip-block-headers', so the duration is for
@@ -2878,13 +2889,29 @@ they set are reported separately."
       (map-values args))))
 
 (defun gptel--tool-progress-duration (seconds)
-  "Return SECONDS, a number, as a short duration string."
+  "Return SECONDS, a number, as a short duration string.
+
+Whole seconds only: a tool call is not measured precisely enough for
+a decimal to mean anything, and the indicator is refreshed at most
+once per `gptel-tool-progress-refresh-interval' anyway."
   (let ((whole (floor seconds)))
     (cond
-     ((< seconds 10) (format "%.1fs" seconds))
      ((< whole 60) (format "%ds" whole))
      ((< whole 3600) (format "%dm%02ds" (/ whole 60) (% whole 60)))
      (t (format "%dh%02dm" (/ whole 3600) (/ (% whole 3600) 60))))))
+
+(defun gptel--tool-progress-duration-minimum ()
+  "Return the shortest duration worth reporting, in seconds.
+
+A call that finished before the indicator could have been refreshed
+once is not worth a duration: the picture the user saw never showed
+it running, and rounding it to whole seconds would report \"0s\".
+This is `gptel-tool-progress-refresh-interval', or one second when
+live updates are off."
+  (or (and (numberp gptel-tool-progress-refresh-interval)
+           (> gptel-tool-progress-refresh-interval 0)
+           gptel-tool-progress-refresh-interval)
+      1))
 
 (defun gptel--tool-progress-timeout (tool-call info)
   "Return the time limit TOOL-CALL is subject to, or nil if it has none.
@@ -2934,46 +2961,65 @@ afterwards in the tool call block."
                               (gptel--tool-progress-arg-values tool-call info)))
     width 0 nil " ...)")))
 
-(defun gptel--tool-progress-timing-string (tool-call info)
-  "Return the start time, elapsed time and limit of TOOL-CALL, from INFO."
+(defun gptel--tool-progress-start-string (tool-call)
+  "Return the time TOOL-CALL started, or nil if it has not started."
+  (when-let* ((started (plist-get tool-call :started))
+              ((numberp started)))
+    (propertize (format-time-string "%H:%M:%S" (seconds-to-time started))
+                'face 'shadow)))
+
+(defun gptel--tool-progress-count-string (tool-call info)
+  "Return how long TOOL-CALL has been running, and its limit, from INFO.
+
+The count reads \"43/120s\": the seconds elapsed out of the seconds
+allowed.  With no limit it is just the elapsed time, \"43s\"."
   (let* ((started (plist-get tool-call :started))
          (finished (plist-get tool-call :finished))
          (timeout (gptel--tool-progress-timeout tool-call info))
          (elapsed (and (numberp started)
-                       (max 0 (- (or finished (float-time)) started))))
-         (parts
-          (delq nil
-                (list (and elapsed (gptel--tool-progress-duration elapsed))
-                      (and (numberp timeout) (> timeout 0)
-                           (concat "limit "
-                                   (gptel--tool-progress-duration timeout)))
-                      (and (numberp started)
-                           (format "started %s"
-                                   (format-time-string
-                                    "%H:%M:%S" (seconds-to-time started))))))))
-    (when parts
-      (propertize (concat "  " (mapconcat #'identity parts ", "))
-                  'face 'shadow))))
+                       (max 0 (floor (- (or finished (float-time)) started))))))
+    (when elapsed
+      (propertize
+       (if (and (numberp timeout) (> timeout 0))
+           (format "%d/%ds" elapsed (floor timeout))
+         (format "%ds" elapsed))
+       'face (if (and (numberp timeout) (> timeout 0)
+                      (>= elapsed timeout))
+                 'error
+               'shadow)))))
 
 (defun gptel--tool-progress-string (tool-calls info)
   "Return the indicator text for TOOL-CALLS, from INFO.
 
-Several running calls are listed one per line, indented under the
-\"Running tools:\" heading.  The width left for the call itself
-leaves room for its timing, so that the timing does not wrap."
-  (let* ((timings
-          (mapcar (lambda (tool-call)
-                    (or (gptel--tool-progress-timing-string tool-call info) ""))
-                  tool-calls))
-         (timing-width (cl-loop for timing in timings
-                                maximize (length timing)))
+Each running call is shown as its start time, the call itself, and
+the seconds it has been running out of the seconds it is allowed:
+
+    Running tool: 10:42:07 (Bash :command \"npm test\") 43/120s
+
+Several running calls are listed one per line under a heading, and
+the width left for each call leaves room for its time and count, so
+that neither wraps."
+  (let* ((entries
+          (cl-loop
+           for tool-call in tool-calls
+           for start = (gptel--tool-progress-start-string tool-call)
+           for count = (gptel--tool-progress-count-string tool-call info)
+           collect (list start count)))
+         (fixed (cl-loop for (start count) in entries
+                         maximize (+ (if start (1+ (length start)) 0)
+                                     (if count (1+ (length count)) 0))))
          (width (max 30 (min (floor (* (window-width) 0.6))
-                             (- (window-width) timing-width 8))))
+                             (- (window-width) fixed 8))))
          (lines (cl-loop for tool-call in tool-calls
-                         for timing in timings
-                         collect (concat (gptel--tool-progress-call-string
-                                          tool-call info width)
-                                         timing))))
+                         for (start count) in entries
+                         collect (mapconcat
+                                  #'identity
+                                  (delq nil
+                                        (list start
+                                              (gptel--tool-progress-call-string
+                                               tool-call info width)
+                                              count))
+                                  " "))))
     (if (cdr tool-calls)
         (concat (propertize "Running tools:" 'face 'font-lock-string-face)
                 "\n"

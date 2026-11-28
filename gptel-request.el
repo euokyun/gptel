@@ -1691,12 +1691,12 @@ Set this to nil for no ceiling."
      :type "integer"
      :optional t
      :description
-     "Seconds to allow this tool call to run before it is abandoned and reported to you as timed out.  Omit it to use the tool's own limit.")
+     "Seconds to allow this tool call to run before it is abandoned and reported to you as timed out.")
     (:name "max_output_chars"
      :type "integer"
      :optional t
      :description
-     "Maximum number of characters of this call's result to return.  A longer result is truncated, with a notice saying how to get the rest.  Omit it to use the tool's own limit."))
+     "Maximum number of characters of this call's result to return.  A longer result is truncated, with a notice saying how to get the rest."))
   "Arguments gptel offers to the LLM for every tool call.
 
 These are added to the argument schema of every tool, whether or
@@ -1714,10 +1714,13 @@ itself implements can be advertised here:
 - \"max_output_chars\", which overrides `gptel-tool-max-result-chars',
   up to `gptel-tool-max-result-chars-max'.
 
-gptel adds the `:minimum' and `:maximum' keys from those limits.
-Entries for any other name are ignored, as are entries whose name
-the tool declares itself in its own ARGS: a tool argument always
-takes precedence over the universal one of the same name.
+gptel adds the `:minimum' and `:maximum' keys from those limits, and
+appends a sentence to each description saying what the tool's own
+limit is, and therefore what omitting the argument means for it, see
+`gptel--tool-limit-hint'.  Entries for any other name are ignored,
+as are entries whose name the tool declares itself in its own ARGS:
+a tool argument always takes precedence over the universal one of the
+same name.
 
 Set this to nil not to advertise any of them.  The limits are still
 enforced, and a tool that declares its own arguments of these names
@@ -1897,12 +1900,37 @@ Returns nil (or 0) for \"no limit\"."
      (t (gptel--tool-limit-value
          (symbol-value (plist-get spec :default)))))))
 
-(defun gptel--tool-universal-args ()
+(defun gptel--tool-limit-hint (tool-spec kind)
+  "Return a sentence telling the model what KIND limit TOOL-SPEC uses.
+
+The model can only adjust a limit it can see, and it sees neither
+the tool's own limit nor the global default: the argument schema is
+all it gets.  So say, in the argument's description, what omitting
+the argument means for this tool, and how far the value may go."
+  (let* ((spec (gptel--tool-limit-spec kind))
+         (own (and (gptel-tool-p tool-spec)
+                   (gptel--tool-limit tool-spec nil kind)))
+         (ceiling (gptel--tool-limit-ceiling kind))
+         (unit (if (eq kind 'timeout) "seconds" "characters")))
+    (concat
+     (if (and (numberp own) (> own 0))
+         (format "Omitting it allows %d %s for this tool." own unit)
+       (format "This tool has no limit by default, so omitting it allows %s."
+               (if ceiling (format "up to %d %s" ceiling unit)
+                 "any amount")))
+     (when (and ceiling (numberp own) (> own 0))
+       (format " The most it accepts is %d %s, the least %d."
+               ceiling unit (or (plist-get spec :min)
+                                (if (eq kind 'timeout) 1 0)))))))
+
+(defun gptel--tool-universal-args (&optional tool-spec)
   "Return the universal arguments to advertise, see `gptel-tool-universal-args'.
 
 Unknown entries are dropped, so that a typo in the user's value
 cannot silently swallow an argument a tool needs.  The `:minimum'
-and `:maximum' keys are filled in from the limits gptel enforces."
+and `:maximum' keys are filled in from the limits gptel enforces,
+and TOOL-SPEC's effective limits are spelled out in the
+descriptions, see `gptel--tool-limit-hint'."
   (cl-loop for arg in gptel-tool-universal-args
            for kind = (cl-loop for (k . spec) in gptel--tool-limit-specs
                                when (equal (plist-get arg :name)
@@ -1918,6 +1946,9 @@ and `:maximum' keys are filled in from the limits gptel enforces."
                                   (plist-get (gptel--tool-limit-spec kind) :min)))
                      (when (and ceiling (not (plist-member arg :maximum)))
                        (plist-put arg :maximum ceiling))
+                     (plist-put arg :description
+                                (concat (plist-get arg :description) " "
+                                        (gptel--tool-limit-hint tool-spec kind)))
                      arg)))
 
 (defun gptel--tool-universal-arg-p (name tool-spec)
@@ -1941,20 +1972,19 @@ does not change the tool's argument list, and therefore the shape of
 the calls it is given.  Adding the arguments twice is a no-op, which
 matters for backends that hand a call to another backend's
 `gptel--parse-tools', like =gptel--gh=."
-  (let ((universal (gptel--tool-universal-args)))
-    (mapcar
-     (lambda (tool)
-       (let ((extra (cl-remove-if
-                     (lambda (arg)
-                       (not (gptel--tool-universal-arg-p
-                             (plist-get arg :name) tool)))
-                     universal)))
-         (if (null extra) tool
-           (let ((copy (gptel--copy-tool tool)))
-             (setf (gptel-tool-args copy)
-                   (append (gptel-tool-args tool) extra))
-             copy))))
-     tools)))
+  (mapcar
+   (lambda (tool)
+     (let ((extra (cl-remove-if
+                   (lambda (arg)
+                     (not (gptel--tool-universal-arg-p
+                           (plist-get arg :name) tool)))
+                   (gptel--tool-universal-args tool))))
+       (if (null extra) tool
+         (let ((copy (gptel--copy-tool tool)))
+           (setf (gptel-tool-args copy)
+                 (append (gptel-tool-args tool) extra))
+           copy))))
+   tools))
 
 (defun gptel--tool-call-set-limits (tool-spec tool-call)
   "Record the effective limits for TOOL-CALL in TOOL-CALL's plist.
@@ -1963,14 +1993,27 @@ TOOL-SPEC is the tool being called, and TOOL-CALL the plist
 describing the call, which holds the model's arguments in its
 :args.  The limits are recorded as :timeout and :max-result-chars,
 so that the request carries the numbers it is actually using for
-UI purposes, see `gptel--call-tool'."
+UI purposes, see `gptel--call-tool'.
+
+A limit the model asked for that gptel narrowed or widened to stay
+inside its own range is recorded under :clamped, as a list of
+\(KIND REQUESTED APPLIED), so that the result can tell the model
+what it actually got, see `gptel--tool-clamp-notice'."
   (dolist (spec gptel--tool-limit-specs)
-    (let ((key (plist-get (cdr spec) :key)))
+    (let* ((kind (car spec))
+           (plist (cdr spec))
+           (key (plist-get plist :key))
+           (requested (plist-get (plist-get tool-call :args)
+                                 (plist-get plist :arg-key)))
+           (applied (gptel--tool-limit tool-spec
+                                       (plist-get tool-call :args) kind)))
       (unless (plist-member tool-call key)
-        (plist-put tool-call key
-                   (gptel--tool-limit tool-spec
-                                      (plist-get tool-call :args)
-                                      (car spec)))))))
+        (plist-put tool-call key applied))
+      (when (and (numberp requested) (numberp applied) (/= requested applied))
+        (unless (assq kind (plist-get tool-call :clamped))
+          (plist-put tool-call :clamped
+                     (append (plist-get tool-call :clamped)
+                             (list (list kind requested applied)))))))))
 
 (defun gptel--tool-call-mark-start (tool-spec tool-call)
   "Record TOOL-CALL's limits and start time before it is run.
@@ -2126,8 +2169,10 @@ running in the background:
    :name \"shell\"
    :async t
    :function (lambda (callback command)
-               (make-process :name \"shell\" :command (list \"bash\" \"-c\" command)
-                             :sentinel (lambda (proc _) (funcall callback ...))))
+               (make-process :name \"shell\"
+                             :command (list \"bash\" \"-c\" command)
+                             :sentinel (lambda (proc _)
+                                         (funcall callback ...))))
    :cancel (lambda (proc) (when (processp proc) (delete-process proc))))
 
 Here is an example definition:
@@ -2488,13 +2533,18 @@ range), or pass max_output_chars to raise the limit%s.]"
 The limit was recorded on TOOL-CALL by `gptel--tool-call-set-limits'.
 RESULT, a string, is cut on a character boundary and stays valid
 UTF-8, since it has already been through
-`gptel--sanitize-raw-bytes'."
+`gptel--sanitize-raw-bytes'.
+
+A limit the model supplied that gptel had to change is reported
+here too, see `gptel--tool-clamp-notice'."
   (let ((limit (plist-get tool-call :max-result-chars))
         (total (length result)))
-    (if (or (not (numberp limit)) (<= limit 0) (<= total limit))
-        result
-      (concat (substring result 0 limit)
-              (gptel--tool-truncation-notice limit total)))))
+    (concat
+     (if (or (not (numberp limit)) (<= limit 0) (<= total limit))
+         result
+       (concat (substring result 0 limit)
+               (gptel--tool-truncation-notice limit total)))
+     (gptel--tool-clamp-notice tool-call))))
 
 (defun gptel--process-tool-call (fsm tool-spec tool-call result)
   "Add tool RESULT to a TOOL-CALL and transition FSM if required.
@@ -2567,16 +2617,61 @@ whether or not they complete synchronously."
               "available.")
     (mapconcat #'gptel--to-string err " ")))
 
-(defun gptel--tool-timeout-string (name timeout)
+(defun gptel--tool-timeout-string (name timeout &optional fate)
   "Return the tool result string reporting that tool NAME timed out at TIMEOUT.
 
 A timeout is reported to the LLM as the result of the tool call, not
 as a signal and not as an aborted request, so that it can retry
-differently in the next turn."
-  (format "Error: tool \"%s\" timed out after %s seconds and was \
-abandoned; partial output is not available. Retry with a narrower command or \
-a shorter operation, or pass a smaller timeout / split the work."
-          name timeout))
+differently in the next turn.
+
+FATE says what became of the call, and defaults to `stopped':
+- `stopped', the call was cancelled by the tool, so its output is
+  gone;
+- `abandoned', nothing could stop it, so it is still running and
+  whatever it produces will be ignored;
+- `interrupted', it was a synchronous tool that Emacs interrupted in
+  the middle of the call.
+
+The message names both ways out -- a larger limit for an operation
+that legitimately needs longer, a narrower one otherwise -- since a
+model that is only told to narrow a slow build will keep splitting
+it instead of asking for the time it needs."
+  (let* ((ceiling (gptel--tool-limit-ceiling 'timeout))
+         (fate-text
+          (pcase fate
+            ('abandoned "and was abandoned; it is still running in the background, \
+and whatever it returns will be ignored")
+            ('interrupted "and was interrupted; its partial output is not available")
+            (_ "and was stopped; its output was discarded")))
+         (raise-text
+          (if ceiling
+              (format "If it legitimately needs longer, retry with a larger timeout \
+(up to %d seconds)" ceiling)
+            "If it legitimately needs longer, retry with a larger timeout")))
+    (format "Error: tool \"%s\" timed out after %s seconds %s.  %s; otherwise \
+narrow the command or split the work into steps that finish sooner."
+            name timeout fate-text raise-text)))
+
+(defun gptel--tool-clamp-notice (tool-call)
+  "Return a note saying which limits gptel changed for TOOL-CALL.
+
+The model that asked for a value outside the range gptel allows is
+given the value gptel used instead, so that it can tell what it is
+working with.  Returns nil when nothing was clamped."
+  (when-let* ((clamped (plist-get tool-call :clamped)))
+    (concat
+     "\n\n... [gptel: the limits you asked for are outside the range gptel \
+allows, so these were used instead: "
+     (mapconcat
+      (lambda (entry)
+        (pcase-let ((`(,kind ,requested ,applied) entry))
+          (format "%s %s %s (you asked for %s)"
+                  (plist-get (gptel--tool-limit-spec kind) :arg)
+                  applied
+                  (if (eq kind 'timeout) "seconds" "characters")
+                  requested)))
+      clamped ", ")
+     ".]")))
 
 (cl-defun gptel--call-tool (tool-spec arg-values deliver &optional tool-call)
   "Call TOOL-SPEC with ARG-VALUES, delivering the outcome to DELIVER.
@@ -2641,18 +2736,22 @@ aborted, see `gptel--cancel-tool-timers'."
          (on-timeout (lambda ()
                        "Abandon the call and report the timeout."
                        (unless delivered
-                         (when tool-call
-                           (plist-put tool-call :timed-out t)
-                           ;; A timeout is an error result, so that backends
-                           ;; that distinguish the two (Anthropic) mark it as
-                           ;; such.
-                           (plist-put tool-call :error t))
-                         (funcall finish (gptel--tool-timeout-string
-                                          name timeout))
-                         ;; Stop what the tool left running, if it can be
-                         ;; stopped.  Its own late delivery is ignored above.
-                         (when-let* ((cancel (gptel-tool-cancel tool-spec)))
+                         (let ((cancel (gptel-tool-cancel tool-spec)))
                            (when tool-call
+                             (plist-put tool-call :timed-out t)
+                             ;; A timeout is an error result, so that backends
+                             ;; that distinguish the two (Anthropic) mark it as
+                             ;; such.
+                             (plist-put tool-call :error t))
+                           (funcall finish
+                                    (gptel--tool-timeout-string
+                                     name timeout
+                                     (cond ((not asyncp) 'interrupted)
+                                           (cancel 'stopped)
+                                           (t 'abandoned))))
+                           ;; Stop what the tool left running, if it can be
+                           ;; stopped.  Its own late delivery is ignored above.
+                           (when (and cancel tool-call)
                              (gptel--abandon-tool-call
                               (list :handle handle :cancel cancel))))))))
     (condition-case err

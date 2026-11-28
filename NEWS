@@ -61,12 +61,15 @@
   gptel now shows the tool calls that are still running below the end
   of the response, instead of leaving the tool call invisible until its
   result block (=#+begin_tool=, or the Markdown equivalent) is inserted.
-  Each running call is shown with the time it started, how long it has
-  been running and the time limit it is subject to:
+  Each running call is shown as the time it started, the call itself,
+  and the seconds it has been running out of the seconds it is allowed:
 
   #+begin_src
-  Running tool: (Bash :command "npm test")  12s, limit 10m00s, started 10:42:07
+  Running tool: 10:42:07 (Bash :command "npm test") 43/120s
   #+end_src
+
+  The count turns to the error face when a call reaches its limit, and
+  reads just "43s" for a tool with no limit.
 
   A call is formatted with the same function that formats it in the
   confirmation prompt, so it looks the same before and while it runs.
@@ -78,17 +81,24 @@
   gptel's parsing of the buffer.  Nothing is left behind if the request
   fails or is aborted.
 
-- New option ~gptel-tool-progress-refresh-interval~, 0.5 seconds by
+- New option ~gptel-tool-progress-refresh-interval~, one second by
   default, refreshing the elapsed time of the running tools while an
-  asynchronous one runs.  Set it to nil to stop the clock.
+  asynchronous one runs.  Times are shown in whole seconds, so there is
+  nothing to gain from a shorter interval; make it longer to have the
+  indicator tick less.  Set it to nil to stop the clock.
 
 - New option ~gptel-tool-result-duration~, non-nil by default, which
-  ends the tool call block with how long the call took:
+  ends the tool call block with how long the call took, in whole
+  seconds:
 
   #+begin_src
-  #+begin_tool (Bash :command "npm test") 12.4s
+  #+begin_tool (Bash :command "npm test") 12s
   #+end_tool
   #+end_src
+
+  A call that finished within one refresh interval gets no duration:
+  the indicator never drew it running, and the count would read "0s",
+  which says less than nothing.
 
   These header lines are stripped before the buffer is sent to the LLM,
   see ~gptel-org--strip-block-headers~, so the duration is for the
@@ -143,13 +153,26 @@
   and =max_output_chars= arguments to the schema of every tool gptel
   sends, so that the model can shorten (or lengthen) the limits of a
   single call without any tool having to declare arguments it does not
-  take.  They are stripped from the argument list before the tool
-  function is called, so tool functions keep their arity; a tool that
-  declares an argument of the same name keeps its own.  Values supplied
-  by the model are clamped to the new options ~gptel-tool-timeout-max~
-  and ~gptel-tool-max-result-chars-max~ (an hour and 200000 characters
-  by default), so a model cannot switch the limits off in one call.
-  Set ~gptel-tool-universal-args~ to nil not to advertise them.
+  take.  Their descriptions say what the tool's own limit is, so the
+  model can tell what omitting the argument means for the tool it is
+  about to call: without that number it had no way of knowing whether
+  its value was an extension or a cut.  They are stripped from the
+  argument list before the tool function is called, so tool functions
+  keep their arity; a tool that declares an argument of the same name
+  keeps its own.  Values supplied by the model are clamped to the new
+  options ~gptel-tool-timeout-max~ and
+  ~gptel-tool-max-result-chars-max~ (an hour and 200000 characters by
+  default), so a model cannot switch the limits off in one call, and a
+  value that had to be changed is reported back with the result, so it
+  can tell what it got instead of what it asked for.  Set
+  ~gptel-tool-universal-args~ to nil not to advertise them.
+
+- A tool that times out now tells the model what became of it: whether
+  the call was stopped, whether it could not be stopped and is still
+  running, or whether a synchronous tool was interrupted.  The result
+  also names the ceiling it may retry with, so that a model whose build
+  legitimately needs longer asks for the time instead of splitting the
+  work forever.
 
 - Tool calls no longer run, and their results are no longer injected,
   after the request that started them has ended.  A tool call that
