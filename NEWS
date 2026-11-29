@@ -68,11 +68,17 @@
   ⠙ #+begin_tool (Bash :command "npm test") 43/120s
   #+end_src
 
-  The header is fontified with the face the block header has, see
-  ~gptel--tool-progress-block-face~, and the spinner in front of it --
-  see ~gptel-tool-progress-spinner~ -- is the one thing the finished
-  block does not have, since it marks the line as still being written.
-  A call is thus the same line before and after it returns, apart from
+  The header is fontified by Org itself, as the buffer is fontified:
+  the indicator builds a real block in a throwaway Org buffer, lets
+  fontification do what it does -- Org's own keywords, ~org-modern~,
+  anything else that reaches block headers -- and shows the result.
+  So a buffer where ~org-modern-block-name~ hides the =#+begin_= part
+  shows the indicator that way too, and a change in how Org or
+  ~org-modern~ draws a header shows up in the indicator without gptel
+  being told about it.  The spinner in front of the header -- see
+  ~gptel-tool-progress-spinner~ -- is the one thing the finished block
+  does not have, since it marks the line as still being written.  A
+  call is thus the same line before and after it returns, apart from
   the count.
 
   The count turns to the error face when a call reaches its limit, and
@@ -100,13 +106,15 @@
   indicator tick less.  Set it to nil to stop the clock.
 
 - New option ~gptel-tool-result-duration~, non-nil by default, which
-  ends the tool call block with how long the call took, in whole
-  seconds:
+  ends the tool call block with how long the call took, in seconds:
 
   #+begin_src
-  #+begin_tool (Bash :command "npm test") 12s
+  #+begin_tool (Bash :command "npm test") 163s
   #+end_tool
   #+end_src
+
+  Seconds rather than minutes, so that the number can be compared with
+  the limit at a glance and stays one word wide at any length.
 
   A call that finished within one refresh interval gets no duration:
   the indicator never drew it running, and the count would read "0s",

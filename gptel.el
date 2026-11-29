@@ -2622,30 +2622,33 @@ USE-MINIBUFFER is non-nil)."
 
 (defvar gptel-tool-result-duration)     ;Defined with the tool indicator below
 
-(defun gptel--tool-call-display-string (name args)
+(defun gptel--tool-call-display-string (name args &optional width)
   "Return the one-line text that shows a call to NAME with ARGS.
 
 This is the call as it appears in a tool call block header, and the
 indicator that shows the call while it runs uses it too, so that a
-running call and the block it becomes carry the same text.
+running call and the block it becomes carry the same text.  WIDTH,
+when given, truncates the result.
 
 Arguments are printed with a limit on their length and on how deep
 they nest -- a call to a tool like `Write' carries a whole file --
 and newlines are flattened, because this ends up on one line."
   (let ((print-length 6)
         (print-level 4))
-    (string-replace
-     "\n" " "
-     (format "(%s %s)" name
-             (string-trim
-              (prin1-to-string
-               (cl-loop for (key value) on (ensure-list args) by #'cddr
-                        collect key
-                        collect (if (stringp value)
-                                    (truncate-string-to-width
-                                     value 200 nil nil "...")
-                                  value)))
-              "(" ")")))))
+    (let ((string
+           (string-replace
+            "\n" " "
+            (format "(%s %s)" name
+                    (string-trim
+                     (prin1-to-string
+                      (cl-loop for (key value) on (ensure-list args) by #'cddr
+                               collect key
+                               collect (if (stringp value)
+                                           (truncate-string-to-width
+                                            value 200 nil nil "...")
+                                         value)))
+                     "(" ")")))))
+      (if width (truncate-string-to-width string width 0 nil " ...)") string))))
 
 (defun gptel--tool-call-duration-string (tool-call)
   "Return how long TOOL-CALL took, formatted for a tool call block header.
@@ -2935,14 +2938,10 @@ they set are reported separately."
 (defun gptel--tool-progress-duration (seconds)
   "Return SECONDS, a number, as a short duration string.
 
-Whole seconds only: a tool call is not measured precisely enough for
-a decimal to mean anything, and the indicator is refreshed at most
-once per `gptel-tool-progress-refresh-interval' anyway."
-  (let ((whole (floor seconds)))
-    (cond
-     ((< whole 60) (format "%ds" whole))
-     ((< whole 3600) (format "%dm%02ds" (/ whole 60) (% whole 60)))
-     (t (format "%dh%02dm" (/ whole 3600) (/ (% whole 3600) 60))))))
+Whole seconds only, and never in minutes: a tool call is not measured
+precisely enough for a decimal, and \"163s\" is both shorter to read
+and easier to compare with a limit than \"2m43s\"."
+  (format "%ds" (floor seconds)))
 
 (defun gptel--tool-progress-duration-minimum ()
   "Return the shortest duration worth reporting, in seconds.
@@ -2968,29 +2967,6 @@ not been dispatched yet, the one it would get, see
     (gptel--tool-limit (gptel--tool-progress-tool-spec tool-call info)
                        (plist-get tool-call :args) 'timeout)))
 
-(defun gptel--tool-progress-face (string)
-  "Return STRING with `font-lock-face' properties turned into `face'.
-
-`gptel--format-tool-call' propertizes its output with
-`font-lock-face', which only Font Lock turns into a face.  This
-indicator is an overlay string, which nothing fontifies, so the
-faces have to be spelled out for it.  A `face' property already on
-the text is combined with it rather than replaced."
-  (let ((pos 0)
-        (length (length string)))
-    (while (< pos length)
-      (let* ((next (or (next-single-property-change
-                        pos 'font-lock-face string length)
-                       length))
-             (face (get-text-property pos 'font-lock-face string))
-             (value (and face (get-text-property pos 'face string)))
-             (new (cond ((not face) value)
-                        ((not value) face)
-                        (t (cons face (ensure-list value))))))
-        (when new (add-face-text-property pos next new nil string))
-        (setq pos next)))
-    string))
-
 (defconst gptel--tool-progress-block-prefix "#+begin_tool "
   "Text a running tool call starts with, matching its result block.
 
@@ -2998,9 +2974,74 @@ The indicator is meant to look like the block that will replace it,
 so the same header text introduces both, see
 `gptel--display-tool-results'.")
 
-(defun gptel--tool-progress-block-face ()
-  "Return the face a tool call block header has in this buffer."
-  (if (derived-mode-p 'org-mode) 'org-block-begin-line 'shadow))
+(defvar-local gptel--tool-progress-fontified nil
+  "Cache of header text fontified for this buffer.
+
+An alist keyed by the text that was fontified, so that a call shown
+on every refresh of the indicator is fontified once.  Cleared with
+the indicator, see `gptel--clear-tool-progress', since the way Org
+fontifies a header can change with the buffer's settings.")
+
+(defconst gptel--tool-progress-fontify-modes
+  '(org-modern-mode org-modern-indent-mode org-indent-mode)
+  "Minor modes copied into the buffer that fontifies a block header.
+
+These change how an Org buffer is drawn rather than how it is parsed,
+and a header has to be fontified the way the buffer it appears in is
+drawn, not the way a default Org buffer is.")
+
+(defun gptel--tool-progress-fontified (text)
+  "Return TEXT fontified the way Org fontifies a block header in this buffer.
+
+TEXT is a tool call block header, e.g.
+\"#+begin_tool (Bash :command \\\"npm test\\\")\".  It is fontified in
+a throwaway Org buffer holding a complete block, and the header line
+is returned with whatever properties fontification put on it --
+`face', and also `invisible', `display' and the rest.  Org itself,
+`org-modern', and any other package whose keywords reach block
+headers are all reproduced, because the fontification is theirs and
+not gptel's guess at it: the indicator reads as the block it will
+become even as those packages change what that looks like.
+
+The buffer-local settings and minor modes of the current buffer are
+carried over first, so a buffer drawn differently from the default
+is reproduced as it is drawn."
+  (or (cdr (assoc text gptel--tool-progress-fontified))
+      (let* ((source (current-buffer))
+             (string
+              (with-temp-buffer
+                (org-mode)
+                (dolist (cell (buffer-local-variables source))
+                  (when (and (consp cell)
+                             (string-prefix-p "org-modern" (symbol-name (car cell))))
+                    (set (make-local-variable (car cell)) (cdr cell))))
+                (dolist (mode gptel--tool-progress-fontify-modes)
+                  (when (and (boundp mode)
+                             (buffer-local-value mode source))
+                    (funcall mode 1)))
+                ;; A header is fontified as part of a block, so give it one.
+                (insert text "\n#+end_tool\n")
+                (font-lock-ensure)
+                (goto-char (point-min))
+                (buffer-substring (point-min) (line-end-position)))))
+        ;; Keep the cache from growing without bound in a long session.
+        (when (>= (length gptel--tool-progress-fontified) 20)
+          (setq gptel--tool-progress-fontified
+                (take 10 gptel--tool-progress-fontified)))
+        (push (cons text string) gptel--tool-progress-fontified)
+        string)))
+
+(defun gptel--tool-progress-width (string)
+  "Return the number of columns STRING occupies when displayed.
+
+Unlike `string-width', this accounts for the properties fontification
+adds: a header whose `#+begin_' is invisible, as `org-modern' makes
+it, takes up less room than its characters suggest, and the layout
+has to know that."
+  (with-temp-buffer
+    (insert string)
+    (goto-char (point-max))
+    (current-column)))
 
 (defun gptel--tool-progress-spinner-frame ()
   "Return the spinner frame to show now, or nil for none.
@@ -3015,21 +3056,6 @@ frame, and the next one advances it."
       ;; `elt' so that the option may be a vector or a list.
       (elt frames (mod (floor (/ (float-time) (max 0.1 step)))
                        (length frames))))))
-
-(defun gptel--tool-progress-call-string (tool-call info width)
-  "Return the call part of TOOL-CALL, truncated to WIDTH, from INFO.
-
-The call is shown by `gptel--tool-call-display-string' on the call's
-own arguments, which is what the result block's header carries, so
-that a running call and the block it becomes read the same.  INFO is
-not consulted: the arguments are shown as the model sent them,
-universal ones included."
-  (ignore info)
-  (truncate-string-to-width
-   (gptel--tool-call-display-string
-    (or (plist-get tool-call :name) "tool")
-    (plist-get tool-call :args))
-   width 0 nil " ...)"))
 
 (defun gptel--tool-progress-count-string (tool-call info)
   "Return how long TOOL-CALL has been running, and its limit, from INFO.
@@ -3100,17 +3126,22 @@ time moves to its own line instead.")
 
 The line is the header of the block the call will become -- the
 spinner, `#+begin_tool', the call and the time it has been running --
-so that a running call and its result line up, and the reader sees
-the same thing before and after.  When the count does not fit, it
-moves to a continuation line rather than letting the line run past
-the window: the call is what the reader is looking for, and a wrapped
-line would break the one-call-per-line layout for every other call."
-  (let* ((face (gptel--tool-progress-block-face))
-         (spinner (gptel--tool-progress-spinner-frame))
+fontified by Org as this buffer is fontified, see
+`gptel--tool-progress-fontified', so that a running call and its
+result are drawn the same.  When the count does not fit, it moves to a
+continuation line rather than letting the line run past the window:
+the call is what the reader is looking for, and a wrapped line would
+break the one-call-per-line layout for every other call."
+  (let* ((spinner (gptel--tool-progress-spinner-frame))
          (count (gptel--tool-progress-count-string tool-call info))
-         (head (concat (if spinner (concat spinner " ") "")
-                       (propertize gptel--tool-progress-block-prefix 'face face)))
-         (head-width (string-width (substring-no-properties head)))
+         (name (or (plist-get tool-call :name) "tool"))
+         (args (plist-get tool-call :args))
+         (prefix gptel--tool-progress-block-prefix)
+         ;; What the prefix costs once fontified: `org-modern' can hide part
+         ;; of it, and the call has to be given the room that is really left.
+         (prefix-width (gptel--tool-progress-width
+                        (gptel--tool-progress-fontified (concat prefix name))))
+         (head-width (+ prefix-width (if spinner 2 0)))
          (count-width (if count (1+ (string-width count)) 0))
          (call-width (- width head-width count-width))
          (call-only (- width head-width))
@@ -3119,33 +3150,33 @@ line would break the one-call-per-line layout for every other call."
     (cl-labels
         ((line (&rest parts)
            (propertize (mapconcat #'identity (delq nil parts) "")
-                       'help-echo detail)))
+                       'help-echo detail))
+         (header (call)
+           "The fontified block header for CALL, an argument string."
+           (gptel--tool-progress-fontified (concat prefix call))))
       (cond
        ;; The call and its count fit on one line.
        ((>= call-width gptel--tool-progress-min-width)
-        (list (line head
-                    (propertize (gptel--tool-progress-call-string
-                                 tool-call info call-width)
-                                'face face)
+        (list (line (and spinner (concat spinner " "))
+                    (header (gptel--tool-call-display-string
+                             name args call-width))
                     (and count " ")
                     count)))
        ;; The call fits without the count: hang the count beneath it.
        ((>= call-only gptel--tool-progress-min-width)
-        (list (line head
-                    (propertize (gptel--tool-progress-call-string
-                                 tool-call info call-only)
-                                'face face))
+        (list (line (and spinner (concat spinner " "))
+                    (header (gptel--tool-call-display-string
+                             name args call-only)))
               (line align (or count ""))))
        ;; Not even that: give the call the whole width, and keep the block
        ;; prefix on its own line so that the call is what gets cut.
-       (t (list (line (propertize gptel--tool-progress-block-prefix 'face face))
-                (line (truncate-string-to-width
-                       (propertize (gptel--tool-progress-call-string
-                                    tool-call info width)
-                                   'face face)
-                       (max 1 (- width (string-width (or count ""))
-                                 (if count 1 0)))
-                       0 nil " ...)")
+       (t (list (line (gptel--tool-progress-fontified prefix))
+                (line (gptel--tool-progress-fontified
+                       (gptel--tool-call-display-string
+                        name args
+                        (max 1 (- width (if count
+                                            (1+ (string-width count))
+                                          0)))))
                       (and count " ") count)))))))
 
 (defun gptel--tool-progress-string (tool-calls info)
@@ -3231,6 +3262,9 @@ from bringing the indicator back."
     (when (buffer-live-p buffer)
       (with-current-buffer buffer
         (gptel--tool-progress-unschedule)
+        ;; The cache holds text fontified for this buffer, which is about to
+        ;; change its settings or its contents: drop it with the indicator.
+        (setq gptel--tool-progress-fontified nil)
         (when (overlayp gptel--tool-progress-overlay)
           (delete-overlay gptel--tool-progress-overlay)
           (setq gptel--tool-progress-overlay nil))))))
