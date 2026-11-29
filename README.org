@@ -1518,6 +1518,8 @@ A finished block is folded, and a running one is not.  Folding hides the block r
 
 The options that describe this are =gptel-tool-result-duration=, which turns the duration in a finished block's header on or off, and =gptel-tool-block-refresh-interval= (one second by default), which is how often a running call's header is updated; set the latter to =nil= to stop the clock and leave the header as it was when the call started.  Hovering a header shows the same information as a tooltip: when the call started, how long it has been running or took, and the limit it is under.
 
+While a response streams, its text is read-only (=gptel-protect-response=) and is kept out of the undo history (=gptel-suppress-response-undo=), so that a stray keystroke cannot land in the middle of the answer and =undo= reaches your own last edit rather than a chunk of the model's output.  Neither covers the rest of the buffer: the next prompt goes below the response and is editable and undoable as usual, text you type does not inherit the lock, and both are lifted when the response is complete.
+
 These header lines are stripped before the buffer is sent to the LLM, so none of this reaches the model: it is for the reader of the transcript.
 
 #+html: </details>
@@ -1880,6 +1882,8 @@ Other Emacs clients for LLMs prescribe the format of the interaction (a comint s
 | =gptel-display-buffer-action=       | Placement of the gptel chat buffer.                                   |
 | =gptel-autosave=                    | Save the chat buffer after each response: nil, file or temp-file      |
 | =gptel-response-separator=          | String inserted before responses                                      |
+| =gptel-protect-response=            | Make a response read-only while it streams                            |
+| =gptel-suppress-response-undo=      | Keep streamed response text out of the undo history                   |
 | =gptel-close-unterminated-blocks=   | Close Org blocks the response left open, so the file reads back       |
 | =gptel-tool-call-prompt-policy=     | What a prompt raised inside a tool call does: approve, inhibit or ask |
 |-------------------------------------+-----------------------------------------------------------------------|

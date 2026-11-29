@@ -243,6 +243,57 @@ is only inserted in dedicated gptel buffers before the AI's response."
 Also inserted before and after non-consecutive tool calls."
   :type 'string)
 
+(defcustom gptel-protect-response t
+  "Whether to make a response read-only while it is streaming.
+
+When non-nil, the text of a response is given the `read-only' text
+property as it streams in, so that a stray keystroke cannot land in
+the middle of it.  The property is removed when the response is
+complete: the transcript is the user's to edit afterwards, and
+`gptel-rewrite', `gptel--previous-variant' and prompt compaction all
+edit it.
+
+The response is not the whole buffer.  The separator and the prompt
+prefix that follow it, and everything below them, stay editable --
+that is where the next prompt is typed -- because insertion at the end
+of the response is not restricted.  Text the user types does not
+inherit the property either.
+
+Tools and reasoning blocks are not affected: they are written by gptel
+into a response that is its own, and gptel writes through the lock.
+A response that arrives in place, replacing text the user selected, is
+not locked at all.
+
+See also `gptel-suppress-response-undo'."
+  :type 'boolean
+  :group 'gptel)
+
+(defcustom gptel-suppress-response-undo t
+  "Whether to keep streamed response text out of the undo history.
+
+When non-nil, the response is inserted with undo recording off, so
+that a response is not an undo step.  Undoing the LLM's output one
+chunk at a time has no use, and it makes `undo' stop at the response
+instead of at the user's own last edit, which is the edit they meant
+to undo.
+
+The user's own edits stay undoable: recording is turned off around
+each insertion of response text only, and it is back on by the time
+the command loop runs again.  The buffer is still marked modified, so
+`gptel-autosave' and the save prompt behave as before.
+
+An error while the response streams cannot leave undo disabled: the
+suppression is a dynamic binding, so it is undone with the
+insertion that was interrupted.
+
+A response inserted in place, replacing a region the user selected,
+is left in the undo history: the text it replaced has to stay
+reachable.
+
+See also `gptel-protect-response'."
+  :type 'boolean
+  :group 'gptel)
+
 ;; Model and interaction parameters
 (defcustom gptel-directives
   '((default     . "You are a large language model living in Emacs and a helpful assistant. Respond concisely.")
@@ -1183,7 +1234,13 @@ For BUF, START, END and BODY-THUNK see `gptel--with-buffer-copy'."
         (set (make-local-variable sym) (buffer-local-value sym buf)))
       (when (and start end) (insert-buffer-substring buf start end))
       (setq major-mode (buffer-local-value 'major-mode buf))
-      (funcall body-thunk))))
+      ;; The copy carries text properties, and a response that is still
+      ;; streaming is `read-only', see `gptel-protect-response'.  BODY-THUNK
+      ;; edits this copy -- it unescapes tool results and strips block
+      ;; headers -- so the lock has to come off for it, or the next request
+      ;; would fail building its prompt.
+      (let ((inhibit-read-only t))
+        (funcall body-thunk)))))
 
 (defsubst gptel--trim-prefixes (s)
   "Remove prompt/response prefixes from string S.

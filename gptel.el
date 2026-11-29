@@ -708,10 +708,12 @@ Link failed to validate, see `gptel-markdown-validate-link' or `gptel-org-valida
               (goto-char tm)
               (dolist (elem (list gptel-response-separator (gptel-prompt-prefix-string)))
                 (when (looking-at (regexp-quote elem)) (goto-char (match-end 0))))
-              (if (or buffer-read-only (get-char-property (point) 'read-only))
+              ;; The text here may carry the response's `read-only' lock while
+              ;; it streams, see `gptel-protect-response'.
+              (if buffer-read-only
                   (message "Cannot insert steering message, buffer read-only: \"%s\"" msg)
                 (message "Could not send steering message, moving to next prompt")
-                (insert msg)))))
+                (let ((inhibit-read-only t)) (insert msg))))))
       (message "Could not send steering message: \"%s\"" msg))))
 
 ;;;; Response text recognition
@@ -1686,9 +1688,12 @@ that variable."
                   (set-marker-insertion-type tm t))
                 (goto-char end)
                 (unless (bolp) (insert "\n"))
-                (insert (mapconcat (lambda (name) (concat "#+end_" name))
-                                   open "\n")
-                        "\n")
+                ;; The closing lines belong to the response, which is locked
+                ;; while it streams, see `gptel-protect-response'.
+                (let ((inhibit-read-only t))
+                  (insert (mapconcat (lambda (name) (concat "#+end_" name))
+                                     open "\n")
+                          "\n"))
                 (when-let* ((tm (plist-get info :tracking-marker)))
                   (set-marker-insertion-type tm nil))))))))))
 
@@ -1715,7 +1720,12 @@ the request succeeded)."
          (start-marker (plist-get info :position)))
     (when (gptel--response-inserting-p info)
       (with-current-buffer (marker-buffer start-marker)
-        (when (or buffer-read-only (get-char-property start-marker 'read-only))
+        ;; Only the buffer being read-only matters here.  A `read-only' text
+        ;; property at START-MARKER means the point is inside a response that
+        ;; is still streaming, see `gptel-protect-response'; gptel writes
+        ;; through that (`inhibit-read-only'), and redirecting the response
+        ;; elsewhere would be wrong.
+        (when buffer-read-only
           (cond
            ((derived-mode-p 'vterm-mode)
             (require 'gptel-integrations)
@@ -1754,6 +1764,8 @@ No state transition here since that's handled by the process sentinels."
          (gptel-buffer (marker-buffer start-marker)))
     (gptel--close-unterminated-blocks info 'completed)
     (gptel--stop-tool-blocks info)
+    ;; The response is complete: hand the transcript back to the user.
+    (gptel--response-unlock info)
     ;; The user may have killed the buffer while the request ran: there is
     ;; then nothing left to update, and nowhere to run the hooks.
     (when (buffer-live-p gptel-buffer)
@@ -1810,6 +1822,7 @@ hooks to run there."
             (gptel-backend-name
              (buffer-local-value 'gptel-backend gptel-buffer))))
       (gptel--close-unterminated-blocks info)
+      (gptel--response-unlock info)
       (if (stringp error-data)
           (message "%s error: (%s) %s" backend-name status (string-trim error-data))
         (when-let* ((error-type (plist-get error-data :type)))
@@ -1849,6 +1862,7 @@ no status line to update and no hooks to run in it."
               (tracking-marker (or (plist-get info :tracking-marker)
                                    start-marker)))
     (gptel--close-unterminated-blocks info)
+    (gptel--response-unlock info)
     (if-let* ((gptel-window (get-buffer-window gptel-buffer 'visible)))
         (with-selected-window gptel-window
           (mapc (lambda (f) (funcall f info)) (plist-get info :post))
@@ -2270,6 +2284,86 @@ kill ring instead."
       (error
        (user-error "Can not resume request: could not read data from buffer!")))))
 
+(defun gptel--response-protect-p (info)
+  "Return non-nil if INFO's response text should be read-only as it arrives.
+
+This is `gptel-protect-response' unless the response is inserted in
+place: a request inserted in place replaces a region the user
+selected, and locking the replacement would leave them unable to
+undo or edit what is there now."
+  (and gptel-protect-response
+       (not (plist-get info :in-place))))
+
+(defun gptel--response-suppress-undo-p (info)
+  "Return non-nil if INFO's response text should stay out of undo.
+
+This is `gptel-suppress-response-undo' unless the response is inserted
+in place, where the text being replaced has to stay reachable by
+`undo'."
+  (and gptel-suppress-response-undo
+       (not (plist-get info :in-place))))
+
+(defun gptel--response-lock (beg end)
+  "Make the text between BEG and END read-only, as response text.
+
+The lock has to hold inside the region but not at its end: the
+separator, the prompt prefix and the next prompt are all inserted
+right after the response, and the user types there while it streams.
+
+  inside        the character at the insertion point carries the
+                property and is front-sticky, so insertion is refused;
+  at END        the character there is outside the region, so nothing
+                restricts insertion;
+  at BEG        refused, which is what makes the region a unit.  gptel
+                itself writes through it, see
+                `gptel--insert-response'.
+
+`rear-nonsticky' is a list, so the `gptel' property keeps the
+stickiness `gptel--inherit-stickiness' relies on."
+  (add-text-properties beg end
+                       '(read-only t
+                                   front-sticky (gptel read-only)
+                                   rear-nonsticky (read-only))))
+
+(defun gptel--response-unlock (info)
+  "Make INFO's response text editable again, now that it is complete.
+
+The text is left as it is when the request is not one whose response
+is inserted into a buffer, or when it was inserted in place, see
+`gptel--response-protect-p'."
+  (when-let* ((start (plist-get info :position))
+              (tracking (or (plist-get info :tracking-marker) start))
+              (buffer (and (markerp start) (marker-buffer start)))
+              ((buffer-live-p buffer)))
+    (with-current-buffer buffer
+      (let ((beg (marker-position start))
+            (end (marker-position tracking)))
+        (when (< beg end)
+          ;; Removing the property is itself a modification, and the text it
+          ;; is on is read-only: this is the one write that has to go through
+          ;; the lock it is removing.
+          (let ((inhibit-read-only t))
+            (remove-text-properties beg end '(read-only nil))))))))
+
+(defun gptel--response-write (info write-fn)
+  "Call WRITE-FN to put response text for INFO into the buffer.
+
+gptel writes its own text into its own response, so it writes through
+the read-only lock it put there, see `gptel-protect-response'.
+
+Undo recording is turned off around the write when
+`gptel-suppress-response-undo' says so, by binding
+`buffer-undo-list' to t for the duration.  The binding is only made in
+that case: binding it to its current value would lose the records
+WRITE-FN makes, since `record_insert' sets the variable rather than
+modifying the list it holds."
+  (if (gptel--response-suppress-undo-p info)
+      (let ((inhibit-read-only t)
+            (buffer-undo-list t))
+        (funcall write-fn))
+    (let ((inhibit-read-only t))
+      (funcall write-fn))))
+
 (defun gptel--insert-response (response info &optional raw)
   "Insert the LLM RESPONSE into the gptel buffer.
 
@@ -2280,7 +2374,13 @@ Optional RAW disables text properties and transformation."
   (let* ((gptel-buffer (plist-get info :buffer))
          (start-marker (plist-get info :position))
          (tracking-marker (plist-get info :tracking-marker)))
-    (pcase response
+    ;; gptel writes its own text into its own response, including when that
+    ;; response is read-only while it streams, see
+    ;; `gptel-protect-response': the lock is there to keep the user's
+    ;; keystrokes out, not gptel's.  Undo recording is off for the same write,
+    ;; see `gptel-suppress-response-undo'.
+    (gptel--response-write info (lambda ()
+      (pcase response
       ((pred stringp)                ;Response text
        (with-current-buffer gptel-buffer
          (when tracking-marker           ;separate from previous response
@@ -2301,7 +2401,12 @@ Optional RAW disables text properties and transformation."
                  (setq response (funcall transformer response)))
                (add-text-properties
                 0 (length response) '(gptel response front-sticky (gptel)) response))
-             (insert response)
+             (let ((beg (point)))
+               (insert response)
+               ;; The text of the response is locked while it arrives, see
+               ;; `gptel-protect-response'.
+               (when (and (not raw) (gptel--response-protect-p info))
+                 (gptel--response-lock beg (point))))
              (plist-put info :tracking-marker (setq tracking-marker (point-marker)))
              ;; "Lock" the tracking marker after inserting the response
              (set-marker-insertion-type tracking-marker nil)))))
@@ -2345,7 +2450,7 @@ Optional RAW disables text properties and transformation."
       (`(tool-call . ,tool-calls)
        (gptel--display-tool-calls tool-calls info))
       (`(tool-result . ,tool-results)
-       (gptel--display-tool-results tool-results info)))))
+       (gptel--display-tool-results tool-results info)))))))
 
 (defun gptel-curl--stream-insert-response (response info &optional raw)
   "Insert streaming RESPONSE from an LLM into the gptel buffer.
@@ -2354,7 +2459,10 @@ INFO is a mutable plist containing information relevant to this buffer.
 See `gptel--url-get-response' for details.
 
 Optional RAW disables text properties and transformation."
-  (pcase response
+  ;; As in `gptel--insert-response': gptel writes through the read-only lock
+  ;; it puts on a streaming response, and its own writes are not undo steps.
+  (gptel--response-write info (lambda ()
+    (pcase response
     ((pred stringp)
      (let ((start-marker (plist-get info :position))
            (tracking-marker (plist-get info :tracking-marker))
@@ -2383,7 +2491,12 @@ Optional RAW disables text properties and transformation."
               0 (length response) '(gptel response front-sticky (gptel))
               response))
            ;; (run-hooks 'gptel-pre-stream-hook)
-           (insert response)
+           (let ((beg (point)))
+             (insert response)
+             ;; The chunk is read-only while it arrives, see
+             ;; `gptel-protect-response'.
+             (when (and (not raw) (gptel--response-protect-p info))
+               (gptel--response-lock beg (point))))
            (run-hooks 'gptel-post-stream-hook)
            ;; "Lock" the tracking marker again
            (set-marker-insertion-type tracking-marker nil)))))
@@ -2397,7 +2510,7 @@ Optional RAW disables text properties and transformation."
      (when (eq (plist-get info :reasoning-block) 'in)
        (when-let* ((rm (plist-get info :reasoning-marker))
                    (tm (plist-get info :tracking-marker)))
-         (move-marker rm tm (marker-buffer tm)))))))
+         (move-marker rm tm (marker-buffer tm)))))))))
 
 ;;;###autoload
 (defun gptel (name &optional _key initial interactivep)
@@ -2560,11 +2673,13 @@ USE-MINIBUFFER is non-nil)."
          (tracking-marker (plist-get info :tracking-marker)))
     ;; pending tool calls look like ((tool callback args) ...)
     (with-current-buffer (marker-buffer start-marker)
+      ;; A `read-only' text property at the end of the response is the
+      ;; response's own lock, see `gptel-protect-response'; the preview is
+      ;; written into the response under `inhibit-read-only' below, so it is
+      ;; not a reason to fall back to the minibuffer.
       (if (or use-minibuffer   ;prompt for confirmation from the minibuffer
               buffer-read-only ;TEMP(tool-preview) Handle read-only buffers better
-              (get-char-property
-               (max (point-min) (1- (or tracking-marker start-marker)))
-               'read-only))
+              )
           (let* ((minibuffer-allow-text-properties t)
                  (backend-name (gptel-backend-name (plist-get info :backend)))
                  (tool-call-names
@@ -2615,20 +2730,24 @@ USE-MINIBUFFER is non-nil)."
             (when (= (point) start-marker) (ignore-errors (backward-char))))
           (save-excursion
             (goto-char (overlay-end ov))
-            (pcase-dolist (`(,tool-spec ,arg-plist _ ,_tool-call) tool-calls)
-              ;; Call tool-specific confirmation prompt
-              (setq arg-values (gptel--map-tool-args tool-spec arg-plist))
-              (if-let* ((funcs (cdr (assoc (gptel-tool-name tool-spec)
-                                           gptel--tool-preview-alist)))
-                        ((functionp (car-safe funcs))))
-                  ;;preview-teardown func   preview-handle overlay/buffer
-                  (push (list (cadr funcs) (funcall (car funcs) arg-values info))
-                        preview-handlers)
-                (push (gptel--format-tool-call (gptel-tool-name tool-spec) arg-values)
-                      confirm-strings)))
-            (and confirm-strings (apply #'insert (nreverse confirm-strings)))
-            (add-text-properties (overlay-end ov) (1- (point))
-                                 '(read-only t font-lock-fontified t))
+            ;; The preview is written into a response that may be locked while
+            ;; it streams; the preview text gets its own `read-only' property
+            ;; below, and is deleted before the call runs.
+            (let ((inhibit-read-only t))
+              (pcase-dolist (`(,tool-spec ,arg-plist _ ,_tool-call) tool-calls)
+                ;; Call tool-specific confirmation prompt
+                (setq arg-values (gptel--map-tool-args tool-spec arg-plist))
+                (if-let* ((funcs (cdr (assoc (gptel-tool-name tool-spec)
+                                             gptel--tool-preview-alist)))
+                          ((functionp (car-safe funcs))))
+                    ;;preview-teardown func   preview-handle overlay/buffer
+                    (push (list (cadr funcs) (funcall (car funcs) arg-values info))
+                          preview-handlers)
+                  (push (gptel--format-tool-call (gptel-tool-name tool-spec) arg-values)
+                        confirm-strings)))
+              (and confirm-strings (apply #'insert (nreverse confirm-strings)))
+              (add-text-properties (overlay-end ov) (1- (point))
+                                   '(read-only t font-lock-fontified t)))
             ;; "Lock" the tracking marker again
             (when tracking-marker (set-marker-insertion-type tracking-marker nil))
             (setq prompt-ov (make-overlay (overlay-end ov) (point) nil t))

@@ -98,6 +98,39 @@
   there is nothing to gain from a shorter interval; make it longer to
   have the header change less often.  Set it to nil to stop the clock.
 
+- New option ~gptel-protect-response~, non-nil by default: the text of a
+  response is read-only while it streams, so that a stray keystroke or a
+  badly aimed yank cannot land in the middle of it.  The lock is removed
+  when the response is complete -- the transcript is yours afterwards,
+  and ~gptel-rewrite~, ~gptel--previous-variant~ and prompt compaction all
+  edit it -- and it never covers the rest of the buffer: the separator
+  and prompt prefix that follow a response, and everything below them,
+  stay editable, so you can still type the next prompt while the answer
+  arrives.  Text you type does not inherit the lock.
+
+  A response inserted in place, replacing a region you selected, is not
+  locked: it replaced your text, and locking the replacement would leave
+  you unable to edit what is there now.
+
+- New option ~gptel-suppress-response-undo~, non-nil by default: a
+  streamed response is not recorded in the undo history.  Undoing the
+  model's output a chunk at a time has no use, and it makes ~undo~ stop
+  at the response instead of at your own last edit.
+
+  Only the response is affected.  Undo recording is turned off around
+  each insertion of response text and back on before the command loop
+  runs again, so your own edits stay undoable, and an error while the
+  response streams cannot leave undo disabled.  The buffer is still
+  marked modified, so ~gptel-autosave~ and the save prompt work as
+  before.  A response inserted in place is left in the undo history: the
+  text it replaced has to stay reachable.
+
+  Note that Emacs records undo entries as buffer positions, so editing
+  text *above* an earlier entry -- typing a prompt while a response
+  streams below it, say -- can make that entry point at the wrong text.
+  That is Emacs' undo, not gptel's; keeping the response out of the
+  history does not change it.
+
 - New option ~gptel-tool-result-duration~, non-nil by default, which
   ends the tool call block with how long the call took, in seconds:
 
