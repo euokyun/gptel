@@ -66,6 +66,8 @@
 (declare-function gptel-curl--stream-insert-response "gptel")
 (declare-function gptel--update-tool-progress "gptel")
 (declare-function gptel--clear-tool-progress "gptel")
+(declare-function gptel--close-tool-blocks "gptel")
+(declare-function gptel--tool-block-finish-header "gptel")
 (declare-function gptel-make-openai "gptel-openai")
 
 
@@ -2429,15 +2431,26 @@ stay finished.  Assigning nil to the state here instead would make
     (push (gptel-fsm-state machine)
           (plist-get (gptel-fsm-info machine) :history))
     (setf (gptel-fsm-state machine) new-state)
-    (when-let* ((handlers (alist-get new-state (gptel-fsm-handlers machine))))
-      (mapc (lambda (h) (funcall h machine)) handlers))
     ;; A request that has ended will no longer deliver the results of the tool
     ;; calls it had running, so their timeout timers are dead weight.  They are
     ;; cancelled here rather than in each terminal handler, so that every state
     ;; machine gptel runs -- including the one `gptel-rewrite' uses, which has no
     ;; terminal handlers -- is covered.
     (when (gptel--request-ended-p machine)
-      (gptel--cancel-tool-timers (gptel-fsm-info machine))))))
+      (gptel--cancel-tool-timers (gptel-fsm-info machine))
+      ;; For the same reason, the blocks of those calls have to be closed
+      ;; here: a call that was running when its request ended will never get
+      ;; a result, and its block would otherwise be left as a header over an
+      ;; empty body, counting for nobody.  This runs before the handlers, so
+      ;; that a block is closed even if a handler cannot be -- the buffer the
+      ;; request was writing into may have been killed.  Like the indicator
+      ;; itself, this is gptel's buffer UI, which `gptel-request' does not
+      ;; load.
+      (when (fboundp 'gptel--close-tool-blocks)
+        (when-let* ((info (gptel-fsm-info machine)))
+          (gptel--close-tool-blocks info))))
+    (when-let* ((handlers (alist-get new-state (gptel-fsm-handlers machine))))
+      (mapc (lambda (h) (funcall h machine)) handlers)))))
 
 (defun gptel--fsm-next (machine)
   "Determine MACHINE's next state according to its transition table.
@@ -2599,6 +2612,13 @@ has ended with state %S."
       ;; `gptel-request' does not need to be loaded with.
       (when (fboundp 'gptel--update-tool-progress)
         (gptel--update-tool-progress info))
+      ;; The call's block stops counting now, even when other calls in the same
+      ;; message are still running: its header is final as soon as the call is,
+      ;; and it says what became of the call -- a duration, a timeout, an
+      ;; error -- instead of the count it was left at.  The body is written
+      ;; with the rest of the results, see `gptel--display-tool-results'.
+      (when (fboundp 'gptel--tool-block-finish-header)
+        (gptel--tool-block-finish-header tool-call))
       ;; All tools have run
       (when (<= (cl-decf remaining) 0) (gptel--fsm-transition fsm)))))
 
@@ -2769,7 +2789,12 @@ aborted, see `gptel--cancel-tool-timers'."
          (t                              ;Synchronous, interruptible
           (with-timeout (timeout (funcall on-timeout))
             (funcall finish (apply (gptel-tool-function tool-spec) arg-values)))))
-      (error (funcall finish (gptel--tool-call-error-string err))))))
+      (error
+       ;; A tool that signals has no result of its own either: the call ends
+       ;; with an error string in its place.  Recorded on the call so that
+       ;; its block says so in its header, see `gptel--tool-call-outcome'.
+       (when tool-call (plist-put tool-call :failed t))
+       (funcall finish (gptel--tool-call-error-string err))))))
 
 (defvar gptel--tool-call-approve-prompts nil
   "Non-nil while a tool call runs under the `approve' prompt policy.
@@ -2941,6 +2966,10 @@ or completed.  It is ignored, see `gptel--process-tool-call'."
                            (when (plist-get info :stream)
                              (funcall (plist-get info :callback) t info)))
 		       (message "Unknown tool called by model: %s" name)
+                       ;; Nothing was dispatched, so there is no block to
+                       ;; fill: this says so in the one inserted with the
+                       ;; result, see `gptel--tool-call-outcome'.
+                       (plist-put tool-call :failed t)
                        (funcall process-tool-result
                                 (format "Error: Tool '%s' is not available. Available tools: %s"
                                         name (mapconcat #'gptel-tool-name

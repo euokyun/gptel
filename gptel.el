@@ -1736,46 +1736,55 @@ No state transition here since that's handled by the process sentinels."
          (gptel-buffer (marker-buffer start-marker)))
     (gptel--close-unterminated-blocks info 'completed)
     (gptel--clear-tool-progress info)
-    (with-current-buffer gptel-buffer
-      (if (not tracking-marker)         ;Empty response
-          (when gptel-mode (gptel--update-status " Empty response" 'success))
-        (set-marker-insertion-type tracking-marker nil) ;Lock tracking-marker
-        (when gptel-mode
-          (unless (plist-get info :in-place)
-            (save-excursion (goto-char tracking-marker)
-                            (insert gptel-response-separator
-                                    (gptel-prompt-prefix-string))))
-          (gptel--update-status  " Ready" 'success)
-          (gptel--update-token-usage (plist-get info :tokens)
-                                     (plist-get info :tokens-full)))))
-    ;; Run hook in visible window to set window-point, BUG #269
-    (if-let* ((gptel-window (get-buffer-window gptel-buffer 'visible)))
-        (with-selected-window gptel-window
+    ;; The user may have killed the buffer while the request ran: there is
+    ;; then nothing left to update, and nowhere to run the hooks.
+    (when (buffer-live-p gptel-buffer)
+      (with-current-buffer gptel-buffer
+        (if (not tracking-marker)         ;Empty response
+            (when gptel-mode (gptel--update-status " Empty response" 'success))
+          (set-marker-insertion-type tracking-marker nil) ;Lock tracking-marker
+          (when gptel-mode
+            (unless (plist-get info :in-place)
+              (save-excursion (goto-char tracking-marker)
+                              (insert gptel-response-separator
+                                      (gptel-prompt-prefix-string))))
+            (gptel--update-status  " Ready" 'success)
+            (gptel--update-token-usage (plist-get info :tokens)
+                                       (plist-get info :tokens-full)))))
+      ;; Run hook in visible window to set window-point, BUG #269
+      (if-let* ((gptel-window (get-buffer-window gptel-buffer 'visible)))
+          (with-selected-window gptel-window
+            (mapc (lambda (f) (funcall f info)) (plist-get info :post))
+            (run-hook-with-args
+             'gptel-post-response-functions
+             (marker-position start-marker) (marker-position tracking-marker)))
+        (with-current-buffer gptel-buffer
           (mapc (lambda (f) (funcall f info)) (plist-get info :post))
           (run-hook-with-args
            'gptel-post-response-functions
-           (marker-position start-marker) (marker-position tracking-marker)))
+           (marker-position start-marker) (marker-position tracking-marker))))
+      ;; Only a completed response is saved: `gptel--handle-error' and
+      ;; `gptel--handle-abort' run the hook above too, and saving half a
+      ;; conversation there is not what `gptel-autosave' is for.
       (with-current-buffer gptel-buffer
-        (mapc (lambda (f) (funcall f info)) (plist-get info :post))
-        (run-hook-with-args
-         'gptel-post-response-functions
-         (marker-position start-marker) (marker-position tracking-marker))))
-    ;; Only a completed response is saved: `gptel--handle-error' and
-    ;; `gptel--handle-abort' run the hook above too, and saving half a
-    ;; conversation there is not what `gptel-autosave' is for.
-    (with-current-buffer gptel-buffer
-      (when (and (buffer-local-value 'gptel-mode gptel-buffer) gptel-autosave)
-        (gptel--autosave)))))
+        (when (and (buffer-local-value 'gptel-mode gptel-buffer) gptel-autosave)
+          (gptel--autosave))))))
 
 (defun gptel--handle-error (fsm)
   "Check for errors in request state FSM.
 
-Perform UI updates and run post-response hooks."
+Perform UI updates and run post-response hooks.  Nothing is reported
+if the buffer FSM was writing into is gone: the error is recorded in
+the request state, but there is no status line to show it in and no
+hooks to run there."
   (gptel--clear-tool-progress (gptel-fsm-info fsm))
   (when-let* ((info (gptel-fsm-info fsm))
-              (error-data (plist-get info :error)))
+              (error-data (plist-get info :error))
+              (gptel-buffer (plist-get info :buffer))
+              ;; The user may have killed the buffer while the request ran:
+              ;; the error is then only recorded, not reported.
+              ((buffer-live-p gptel-buffer)))
     (let* ((status (plist-get info :status))
-           (gptel-buffer (plist-get info :buffer))
            (start-marker (plist-get info :position))
            (tracking-marker (or (plist-get info :tracking-marker)
                                 start-marker))
@@ -1809,10 +1818,15 @@ Perform UI updates and run post-response hooks."
                                      (plist-get info :tokens-full)))))))
 
 (defun gptel--handle-abort (fsm)
-  "Perform UI update on `gptel-abort' for FSM."
+  "Perform UI update on `gptel-abort' for FSM.
+
+Nothing is done if the buffer FSM was writing into is gone: there is
+no status line to update and no hooks to run in it."
   (gptel--clear-tool-progress (gptel-fsm-info fsm))
   (when-let* ((info (gptel-fsm-info fsm))
               (gptel-buffer (plist-get info :buffer))
+              ;; The user may have killed the buffer while the request ran.
+              ((buffer-live-p gptel-buffer))
               (start-marker (plist-get info :position))
               (tracking-marker (or (plist-get info :tracking-marker)
                                    start-marker)))
@@ -1896,6 +1910,10 @@ Perform UI updates and run post-response hooks."
                            (result (plist-get hook-func-result :result)))
                        (when blockp
                          (plist-put tool-call :error t)
+                         ;; :error is what the backend reports to the model;
+                         ;; :failed is what the block's header says, see
+                         ;; `gptel--tool-call-outcome'.
+                         (plist-put tool-call :failed t)
                          (setq result
                                (concat "<tool_call_error>\n"
                                        (if (stringp blockp) blockp
@@ -1946,6 +1964,7 @@ Also run the request-local :post-tool functions."
                            (result (plist-get hook-func-result :result)))
                        (when blockp
                          (plist-put tool-call :error t)
+                         (plist-put tool-call :failed t)
                          (setq result
                                (concat "<tool_call_error>\n"
                                        (if (stringp blockp) blockp
@@ -2668,6 +2687,42 @@ call finished before the indicator would have shown it at all, see
         (when (>= elapsed (gptel--tool-progress-duration-minimum))
           (format " %s" (gptel--tool-progress-duration elapsed)))))))
 
+(defun gptel--tool-call-outcome (tool-call)
+  "Return how TOOL-CALL ended, when it did not end cleanly.
+
+The value is one of `timed-out', `aborted' and `error', for a call
+that has no result of its own: it was cut off at its time limit, the
+request that made it ended before the call returned, or the tool
+signalled instead of returning.  A call that is still running, and
+one that returned normally, both have none.
+
+The keys this reads are recorded where each of those happens, see
+`gptel--call-tool' and `gptel--close-tool-blocks'; :error is
+deliberately not one of them, since gptel also sets it to mark a
+result for the backends that report failures to the model."
+  (cond ((plist-get tool-call :timed-out) 'timed-out)
+        ((plist-get tool-call :aborted) 'aborted)
+        ((plist-get tool-call :failed) 'error)))
+
+(defun gptel--tool-call-outcome-string (tool-call)
+  "Return what became of a cut-short TOOL-CALL, for its block header.
+
+It takes the place of the duration, and is laid out like it:
+\"120s, timed out\", \"7s, aborted\", \"3s, error\".  A call whose
+duration is not shown, see `gptel-tool-result-duration', says only
+what became of it.  Either way the fate is marked with the `error'
+face, so that it is not read as a normal result at a glance."
+  (when-let* ((outcome (gptel--tool-call-outcome tool-call)))
+    (concat (if-let* ((duration (gptel--tool-call-duration-string tool-call)))
+                (concat duration ", ")
+              " ")
+            (propertize
+             (pcase outcome
+               ('timed-out "timed out")
+               ('aborted "aborted")
+               ('error "error"))
+             'face 'error))))
+
 ;;; Tool call blocks
 ;;
 ;; A tool call is shown as a block -- `#+begin_tool' in Org buffers, a fenced
@@ -2694,6 +2749,23 @@ call finished before the indicator would have shown it at all, see
 ;; nothing to fill in.  `:block-filled' says whether the body has been
 ;; written, which is how two calls with the same name and arguments are told
 ;; apart when their results arrive.
+;;
+;; A call that does not finish cleanly says so in its block.  It has three
+;; ways not to finish, and each ends with the count replaced by the call's
+;; fate -- `120s, timed out', `7s, aborted', `3s, error' -- and the body
+;; holding what happened, see `gptel--tool-call-outcome-string':
+;;
+;;   - it runs into its time limit: `gptel--call-tool' reports the timeout
+;;     as the tool's result, so the block is filled in like any other;
+;;   - the tool signals: also a result, and the block is filled in; so is a
+;;     call that gptel or a `gptel-pre-tool-call-functions' hook answers
+;;     itself, which never gets a block until its result is inserted whole;
+;;   - the request ends first -- aborted, timed out, failed: no result will
+;;     ever arrive, so `gptel--close-tool-blocks' closes the block itself.
+;;
+;; The last is why blocks have to be closed from the request's terminal
+;; states as well as from the result path: an aborted call leaves a block
+;; that nothing else will ever fill.
 
 (defun gptel--tool-call-running-p (tool-call)
   "Return non-nil if TOOL-CALL has been dispatched and has not returned."
@@ -2757,17 +2829,21 @@ which keeps it out of what gptel sends to the LLM."
   "Return the propertized header line of TOOL-CALL's block, from INFO.
 
 The line ends with how long the call has been running while it runs,
-see `gptel--tool-progress-count-string', and with how long it took
-once it has returned, see `gptel--tool-call-duration-string'.  FINISHED
-says that it has returned; by default TOOL-CALL is asked, which knows
-as soon as its result is recorded.  The line does not include the
-newline that ends it."
+see `gptel--tool-progress-count-string', and, once it has returned,
+with how long it took, see `gptel--tool-call-duration-string', or with
+what became of it when it did not finish cleanly, see
+`gptel--tool-call-outcome-string'.  FINISHED says that it has
+returned; by default TOOL-CALL is asked, which knows as soon as its
+result is recorded.  The line does not include the newline that ends
+it."
   (let* ((orgp (derived-mode-p 'org-mode))
          (finished (or finished (plist-get tool-call :result)))
          (string (concat (if orgp "#+begin_tool " "``` tool ")
                          (gptel--tool-block-call-string tool-call)
                          (if finished
-                             (or (gptel--tool-call-duration-string tool-call) "")
+                             (or (gptel--tool-call-outcome-string tool-call)
+                                 (gptel--tool-call-duration-string tool-call)
+                                 "")
                            (if-let* ((count (gptel--tool-progress-count-string
                                              tool-call info)))
                                (concat " " count)
@@ -2808,11 +2884,23 @@ see `gptel--tool-call-bound-p'."
        (concat "\n" call "\n\n" result)))
    'gptel (cons 'tool id)))
 
+(defconst gptel--tool-block-property 'gptel--tool-block
+  "Text property that marks the header line as a call's own block.
+
+Its value is the call whose block it is, so that the line can be told
+from any other `#+begin_tool' that happens to be where the markers
+point: what is written into a block is resolved through the text, and
+text outlives the block it belonged to -- a revert, a `erase-buffer',
+or a copy of the block elsewhere leaves a marker and a matching line
+behind.  The overlay that shows a running call is identified the same
+way, by being the overlay object itself, see `gptel--tool-progress-tick'.")
+
 (defun gptel--tool-block-intact-p (tool-call)
   "Return non-nil if TOOL-CALL's block is still in the current buffer.
 
-The markers are in order and still in this buffer, and the header line
-still begins a tool call block.  Either may have gone: the user can
+The markers are in order and still in this buffer, the header line
+still begins a tool call block, and it is this call's own header line,
+see `gptel--tool-block-property'.  Either may have gone: the user can
 delete the block, and a revert takes the buffer's text with it, but
 the markers survive both as detached or collapsed positions.  A block
 that is no longer a block is not written to -- the result is inserted
@@ -2834,6 +2922,7 @@ afresh instead, see `gptel--display-tool-results'."
                   (<= (point-min) h)
                   (< h b) (<= b be) (< be e)
                   (<= e (point-max))
+                  (eq (get-text-property h gptel--tool-block-property) tool-call)
                   (save-excursion
                     (goto-char h)
                     (looking-at-p
@@ -2862,11 +2951,16 @@ new text the gptel property of whatever it was inserted next to, see
 wrong: in Org the line is stripped from the prompt by its own regexp,
 see `gptel-org--strip-block-headers', and a gptel property on it would
 make `gptel-org--unescape-tool-results' read it as a tool call; outside
-Org the line has to stay `ignore'."
+Org the line has to stay `ignore'.  The line also carries
+`gptel--tool-block-property', which says whose block it is."
   (if (derived-mode-p 'org-mode)
       (remove-text-properties beg end '(gptel nil front-sticky nil))
     (add-text-properties beg end
-                         (gptel--tool-block-header-properties tool-call info))))
+                         (gptel--tool-block-header-properties tool-call info)))
+  ;; Which call the line belongs to, for `gptel--tool-block-intact-p': the
+  ;; header is rewritten in place as the call runs, so it is put back here
+  ;; rather than left to the text that was inserted.
+  (add-text-properties beg end (list gptel--tool-block-property tool-call)))
 
 (defun gptel--tool-block-put-end-properties (beg end)
   "Put the end line's properties on the text from BEG to END.
@@ -2911,6 +3005,23 @@ call runs.  The call's own end is written by
               (insert text)
               (gptel--tool-block-put-header-properties
                beg (+ beg (length text)) tool-call info))))))))
+
+(defun gptel--tool-block-finish-header (tool-call)
+  "Rewrite TOOL-CALL's block header now that the call has ended.
+
+The body is written when the results are displayed, see
+`gptel--display-tool-results', which happens once every call in the
+message has returned.  The header does not have to wait for that: a
+call that has ended knows its duration, or what became of it, and a
+block that has stopped counting is not to be mistaken for one that is
+still running -- which it would be, next to a slower call in the same
+message.  Nothing is done if the block is gone, see
+`gptel--tool-block-intact-p'."
+  (let* ((header (plist-get tool-call :block-header))
+         (buffer (and (markerp header) (marker-buffer header))))
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (gptel--tool-block-rewrite-header tool-call nil 'finished)))))
 
 (defun gptel--tool-block-fill (tool-call body info)
   "Write BODY into TOOL-CALL's block, and its duration into its header.
@@ -3035,6 +3146,60 @@ second for as long as the call does."
     (gptel--tool-block-rewrite-header tool-call nil))
   (length gptel--tool-blocks))
 
+(defun gptel--tool-block-cut-short-result (info)
+  "Return the result text for a call its request ended before.
+
+INFO is the request state, whose `:error' says why the request ended
+when gptel knows -- a request timeout, a failed connection, a hook
+that stopped it.  The text is phrased as a tool result because that is
+what the block holds: the call was made, and it produced nothing.  It
+is read back as that result by the next request, which is why it says
+what became of the call rather than being left blank."
+  (let ((reason (plist-get info :error)))
+    (concat "Error: this tool call did not finish.  The request ended "
+            "before it returned, so no result is available."
+            (when reason
+              (concat "\n" (string-trim (gptel--to-string reason)))))))
+
+(defun gptel--close-tool-blocks (info)
+  "End the blocks of INFO's tool calls that are still running.
+
+Called when the request ends, one way or another: a call that was
+running when its request was aborted, timed out or failed will not get
+a result, so its block is closed here rather than left as a header
+pointing at nothing.  The header stops counting and says the call was
+aborted, the body says why, see
+`gptel--tool-block-cut-short-result', and the call is given a :result,
+so that nothing looks for one afterwards.
+
+A block that is gone from the buffer, or that has been edited out of
+shape, is left alone: the text there is the user's, and this only ever
+writes into a block it still recognizes as its own, see
+`gptel--tool-block-intact-p'."
+  (when (listp info)
+    (let ((result (gptel--tool-block-cut-short-result info)))
+      (dolist (tool-call (plist-get info :tool-use))
+        (when (and (gptel--tool-call-running-p tool-call)
+                   (markerp (plist-get tool-call :block-header))
+                   (buffer-live-p (marker-buffer
+                                   (plist-get tool-call :block-header))))
+          (with-current-buffer (marker-buffer
+                                (plist-get tool-call :block-header))
+            ;; Before the header is written: the fate is what it says.
+            (plist-put tool-call :aborted t)
+            (plist-put tool-call :finished (float-time))
+            (unless (gptel--tool-block-fill
+                     tool-call
+                     (gptel--tool-block-body-string
+                      (plist-get tool-call :name) (plist-get tool-call :args)
+                      (plist-get tool-call :id) result)
+                     info)
+              ;; The body could not be written -- the block lost its end
+              ;; line, say -- but a header that stops counting and says
+              ;; what became of the call is still worth having.
+              (gptel--tool-block-rewrite-header tool-call info 'finished)))
+          (plist-put tool-call :result result))))))
+
 (defun gptel--display-tool-results (tool-results info)
   "Insert TOOL-RESULTS into buffer.
 
@@ -3050,86 +3215,102 @@ finished off with the duration and its body is filled in.  When the
 block is gone -- the user deleted it, or the buffer was reverted -- the
 block is inserted whole, as it used to be."
   (let* ((start-marker (plist-get info :position))
+         (buffer (marker-buffer start-marker))
          (tool-marker (plist-get info :tool-marker))
          (tracking-marker (plist-get info :tracking-marker)))
-    ;; Insert tool results
-    (with-current-buffer (marker-buffer start-marker)
-      (when gptel-include-tool-results
-        (cl-loop
-         for (tool args result) in tool-results
-         if (gptel--tool-block-included-p tool info)
-         do (let* ((name (gptel-tool-name tool))
-                   (separator        ;Separate from response prefix if required
-                    (cond ((not tracking-marker)
-                           (and gptel-mode
-                                (not (string-suffix-p
-                                      "\n" (gptel-response-prefix-string)))
-                                "\n")) ;start of response
-                          ((not tool-marker) gptel-response-separator)
-                          ((and (not (= tracking-marker tool-marker))
-                                (not (eq (char-before tracking-marker) ?\n)))
-                           gptel-response-separator)))
-                   (tool-use
-                    ;; A tool can be called more than once in a message, so
-                    ;; the call is matched by its arguments as well; the name
-                    ;; alone picks the first of them, and with it the wrong
-                    ;; id and the wrong duration.  Two identical calls are
-                    ;; told apart by which of them has been filled in
-                    ;; already.  A call gptel cannot find is given the
-                    ;; block's text from the result itself, so that the block
-                    ;; still says which call it holds.
-                    (or (cl-find-if
-                         (lambda (tu)
-                           (and (not (plist-get tu :block-filled))
-                                (equal (plist-get tu :name) name)
-                                (equal (plist-get tu :args) args)))
-                         (plist-get info :tool-use))
-                        (cl-find-if
-                         (lambda (tu) (and (equal (plist-get tu :name) name)
-                                           (equal (plist-get tu :args) args)))
-                         (plist-get info :tool-use))
-                        (cl-find-if
-                         (lambda (tu) (equal (plist-get tu :name) name))
-                         (plist-get info :tool-use))
-                        (list :name name :args args :result t)))
-                   (result-final       ;Check if the results should be excluded
-                    (if (or (eq gptel-include-tool-results 'call)
-                            (and (eq gptel-include-tool-results 'auto)
-                                 (eq (gptel-tool-include tool) 'call)))
-                        "(Cached tool result — available during original generation but not replayed)"
-                      result))
-                   (body (gptel--tool-block-body-string
-                          name args (plist-get tool-use :id) result-final)))
-              (unless (gptel--tool-block-fill tool-use body info)
-                ;; The block is gone from the buffer, so it is inserted whole,
-                ;; as it used to be.
-                ;;
-                ;; TODO(tool) the fenced block is used for all front-ends but
-                ;; Org.  At least escape markdown.
-                (funcall
-                 (plist-get info :callback)
-                 (concat separator
-                         (gptel--tool-block-header-string tool-use info 'finished)
-                         body
-                         (gptel--tool-block-end-string))
-                 info
-                 'raw))
-              ;; tool-result insertion has updated the tracking marker
-              (unless tracking-marker
-                (setq tracking-marker (plist-get info :tracking-marker)))
-              (if tool-marker
-                  (move-marker tool-marker tracking-marker)
-                (setq tool-marker (copy-marker tracking-marker nil))
-                (plist-put info :tool-marker tool-marker))
-              (ignore-errors             ;fold drawer
-                (save-excursion
-                  (goto-char (or (plist-get tool-use :block-end)
-                                 tracking-marker))
-                  (forward-line -1)
-                  (if (derived-mode-p 'org-mode)
-                      (when (looking-at-p "^#\\+end_tool") (org-cycle))
-                    (when (looking-at-p "^```")
-                      (gptel-markdown-cycle-block)))))))))))
+    ;; Insert tool results.  The buffer they belong in may be gone, if the
+    ;; user killed it while the call was running: there is then nowhere to
+    ;; put them, and the request is over as far as the buffer is concerned.
+    (when (buffer-live-p buffer)
+      (with-current-buffer buffer
+        (when gptel-include-tool-results
+          (cl-loop
+           for (tool args result) in tool-results
+           if (gptel--tool-block-included-p tool info)
+           do (let* ((called (and tool (gptel-tool-name tool)))
+                     (separator        ;Separate from response prefix if required
+                      (cond ((not tracking-marker)
+                             (and gptel-mode
+                                  (not (string-suffix-p
+                                        "\n" (gptel-response-prefix-string)))
+                                  "\n")) ;start of response
+                            ((not tool-marker) gptel-response-separator)
+                            ((and (not (= tracking-marker tool-marker))
+                                  (not (eq (char-before tracking-marker) ?\n)))
+                             gptel-response-separator)))
+                     (tool-use
+                      ;; A tool can be called more than once in a message, so
+                      ;; the call is matched by its arguments as well; the name
+                      ;; alone picks the first of them, and with it the wrong
+                      ;; id and the wrong duration.  Two identical calls are
+                      ;; told apart by which of them has been filled in
+                      ;; already.  A call gptel cannot find is given the
+                      ;; block's text from the result itself, so that the block
+                      ;; still says which call it holds.  A tool gptel does not
+                      ;; know has no spec to take a name from, so such a call
+                      ;; is found by its arguments, and named by the call.
+                      (or (and called
+                               (cl-find-if
+                                (lambda (tu)
+                                  (and (not (plist-get tu :block-filled))
+                                       (equal (plist-get tu :name) called)
+                                       (equal (plist-get tu :args) args)))
+                                (plist-get info :tool-use)))
+                          (and called
+                               (cl-find-if
+                                (lambda (tu) (and (equal (plist-get tu :name) called)
+                                                  (equal (plist-get tu :args) args)))
+                                (plist-get info :tool-use)))
+                          (and called
+                               (cl-find-if
+                                (lambda (tu) (equal (plist-get tu :name) called))
+                                (plist-get info :tool-use)))
+                          (cl-find-if
+                           (lambda (tu)
+                             (and (not (plist-get tu :block-filled))
+                                  (equal (plist-get tu :args) args)))
+                           (plist-get info :tool-use))
+                          (list :args args :result t)))
+                     (name (or called (plist-get tool-use :name) "tool"))
+                     (result-final       ;Check if the results should be excluded
+                      (if (or (eq gptel-include-tool-results 'call)
+                              (and tool
+                                   (eq gptel-include-tool-results 'auto)
+                                   (eq (gptel-tool-include tool) 'call)))
+                          "(Cached tool result — available during original generation but not replayed)"
+                        result))
+                     (body (gptel--tool-block-body-string
+                            name args (plist-get tool-use :id) result-final)))
+                (unless (gptel--tool-block-fill tool-use body info)
+                  ;; The block is gone from the buffer, so it is inserted whole,
+                  ;; as it used to be.
+                  ;;
+                  ;; TODO(tool) the fenced block is used for all front-ends but
+                  ;; Org.  At least escape markdown.
+                  (funcall
+                   (plist-get info :callback)
+                   (concat separator
+                           (gptel--tool-block-header-string tool-use info 'finished)
+                           body
+                           (gptel--tool-block-end-string))
+                   info
+                   'raw))
+                ;; tool-result insertion has updated the tracking marker
+                (unless tracking-marker
+                  (setq tracking-marker (plist-get info :tracking-marker)))
+                (if tool-marker
+                    (move-marker tool-marker tracking-marker)
+                  (setq tool-marker (copy-marker tracking-marker nil))
+                  (plist-put info :tool-marker tool-marker))
+                (ignore-errors             ;fold drawer
+                  (save-excursion
+                    (goto-char (or (plist-get tool-use :block-end)
+                                   tracking-marker))
+                    (forward-line -1)
+                    (if (derived-mode-p 'org-mode)
+                        (when (looking-at-p "^#\\+end_tool") (org-cycle))
+                      (when (looking-at-p "^```")
+                        (gptel-markdown-cycle-block))))))))))))
 
 (defun gptel--format-tool-call (name arg-values)
   "Format a tool call for display in the buffer.
