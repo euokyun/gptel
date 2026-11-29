@@ -2510,6 +2510,16 @@ a request ends: nothing will collect those results any more."
     (dolist (key '(:tool-result :tool-use :error :http-status :reasoning :tokens))
       (when (plist-get req-info key)
         (plist-put req-info key nil)))
+    ;; `:reasoning-block' is not in the list above, and deliberately so: a
+    ;; model can keep reasoning across a tool call, so a block that is still
+    ;; open (the value `in') has to stay open for the next turn.  But `done'
+    ;; and `t' both mean this turn's reasoning is over.  Left in place, they
+    ;; make every later turn of the request drop its reasoning twice over:
+    ;; the backend's parser stops collecting it (`gptel-openai' checks the
+    ;; same key), so it is neither shown nor sent back with the tool results,
+    ;; and the user pays for it without seeing it.  Reset those.
+    (when (memq (plist-get req-info :reasoning-block) '(done t))
+      (plist-put req-info :reasoning-block nil))
     (funcall
      (if gptel-use-curl
          #'gptel-curl-get-response
