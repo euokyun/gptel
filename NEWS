@@ -179,6 +179,17 @@
   legitimately needs longer asks for the time instead of splitting the
   work forever.
 
+- The output of a stopped tool call is no longer thrown away.  When a
+  call times out, gptel stops it with the tool's =:cancel= function and
+  now also uses that function's return value: a tool that can stop its
+  call can usually say what the call printed before it was stopped, and
+  that is reported to the model with the timeout.  A build or a test
+  run killed at the limit has usually said a great deal by then, and an
+  empty result says nothing except that something was too slow.  The
+  =:cancel= function of ~gptel-make-tool~ returns the output it
+  salvages; the "Bash" tool in gptel-agent returns everything its
+  command printed.
+
 - Tool calls no longer run, and their results are no longer injected,
   after the request that started them has ended.  A tool call that
   arrived for a finished request used to leave the request state
