@@ -75,7 +75,12 @@
   So a buffer where ~org-modern-block-name~ hides the =#+begin_= part
   shows the indicator that way too, and a change in how Org or
   ~org-modern~ draws a header shows up in the indicator without gptel
-  being told about it.  The spinner in front of the header -- see
+  being told about it: the buffer's fontification state, its
+  buffer-local keywords and its =jit-lock= functions are carried over
+  before the header is fontified.  What cannot be carried over is a
+  header drawn with an overlay rather than with text properties, since
+  an overlay has no counterpart in a string; such a header is shown
+  unfontified.  The spinner in front of the header -- see
   ~gptel-tool-progress-spinner~ -- is the one thing the finished block
   does not have, since it marks the line as still being written.  A
   call is thus the same line before and after it returns, apart from

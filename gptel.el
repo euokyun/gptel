@@ -2990,6 +2990,25 @@ These change how an Org buffer is drawn rather than how it is parsed,
 and a header has to be fontified the way the buffer it appears in is
 drawn, not the way a default Org buffer is.")
 
+(defconst gptel--tool-progress-fontify-variables
+  '(font-lock-keywords
+    font-lock-keywords-only
+    font-lock-keywords-case-fold-search
+    font-lock-extra-managed-props
+    font-lock-syntactic-keywords
+    font-lock-syntactic-face-function
+    font-lock-multiline
+    jit-lock-functions)
+  "Fontification state copied into the buffer that fontifies a header.
+
+Any of these can be set buffer-locally to draw a block header
+differently -- by a package, or by a user's own configuration -- and
+the header is fontified in a fresh buffer, which starts with none of
+it.  Copying them is what makes the indicator show the header the
+buffer would show, rather than the header a default Org buffer
+would show.  Variables that are not buffer-local in the source are
+left alone: their global value is already right.")
+
 (defun gptel--tool-progress-fontified (text)
   "Return TEXT fontified the way Org fontifies a block header in this buffer.
 
@@ -2997,24 +3016,33 @@ TEXT is a tool call block header, e.g.
 \"#+begin_tool (Bash :command \\\"npm test\\\")\".  It is fontified in
 a throwaway Org buffer holding a complete block, and the header line
 is returned with whatever properties fontification put on it --
-`face', and also `invisible', `display' and the rest.  Org itself,
-`org-modern', and any other package whose keywords reach block
-headers are all reproduced, because the fontification is theirs and
-not gptel's guess at it: the indicator reads as the block it will
-become even as those packages change what that looks like.
+`face', and also `invisible', `display' and the rest.
 
-The buffer-local settings and minor modes of the current buffer are
-carried over first, so a buffer drawn differently from the default
-is reproduced as it is drawn."
+The fontification is Org's own, not gptel's imitation of it: a header
+is inserted as part of a block and fontified there, so a change in how
+Org draws block headers -- its keywords, its functions, `org-modern',
+a theme, anything that reaches a block header -- shows up here without
+gptel being told about it.  The buffer's own fontification state is
+carried over first, see `gptel--tool-progress-fontify-variables' and
+`gptel--tool-progress-fontify-modes', and `jit-lock' functions are run
+too, which `font-lock-ensure' alone does not do.
+
+What cannot be carried over is anything that does not live in the
+text: an overlay a package puts on a block header has no counterpart
+in a string, so a header drawn that way is shown unfontified."
   (or (cdr (assoc text gptel--tool-progress-fontified))
       (let* ((source (current-buffer))
              (string
               (with-temp-buffer
                 (org-mode)
+                ;; Everything the buffer's fontification may depend on.
                 (dolist (cell (buffer-local-variables source))
                   (when (and (consp cell)
                              (string-prefix-p "org-modern" (symbol-name (car cell))))
                     (set (make-local-variable (car cell)) (cdr cell))))
+                (dolist (var gptel--tool-progress-fontify-variables)
+                  (when (local-variable-p var source)
+                    (set (make-local-variable var) (buffer-local-value var source))))
                 (dolist (mode gptel--tool-progress-fontify-modes)
                   (when (and (boundp mode)
                              (buffer-local-value mode source))
@@ -3022,6 +3050,11 @@ is reproduced as it is drawn."
                 ;; A header is fontified as part of a block, so give it one.
                 (insert text "\n#+end_tool\n")
                 (font-lock-ensure)
+                ;; `font-lock-ensure' runs the keywords; a package that
+                ;; fontifies with jit-lock instead needs this.
+                (when (fboundp 'jit-lock-fontify-now)
+                  (with-demoted-errors "gptel tool indicator: %S"
+                    (jit-lock-fontify-now (point-min) (point-max))))
                 (goto-char (point-min))
                 (buffer-substring (point-min) (line-end-position)))))
         ;; Keep the cache from growing without bound in a long session.
