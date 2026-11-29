@@ -61,23 +61,30 @@
   gptel now shows the tool calls that are still running below the end
   of the response, instead of leaving the tool call invisible until its
   result block (=#+begin_tool=, or the Markdown equivalent) is inserted.
-  Each running call is shown as the time it started, the call itself,
-  and the seconds it has been running out of the seconds it is allowed:
+  A running call is shown the way its result block will look, with the
+  time it has been running where the block carries the duration:
 
   #+begin_src
-  Running tool: 10:42:07 (Bash :command "npm test") 43/120s
+  ⠙ #+begin_tool (Bash :command "npm test") 43/120s
   #+end_src
 
+  The header is fontified with the face the block header has, see
+  ~gptel--tool-progress-block-face~, and the spinner in front of it --
+  see ~gptel-tool-progress-spinner~ -- is the one thing the finished
+  block does not have, since it marks the line as still being written.
+  A call is thus the same line before and after it returns, apart from
+  the count.
+
   The count turns to the error face when a call reaches its limit, and
-  reads just "43s" for a tool with no limit.
+  reads just "43s" for a tool with no limit.  Hovering a running call,
+  or a finished block header, shows when the call started, how long it
+  ran or has been running, and the limit it was under, see
+  ~gptel--tool-call-detail-string~.
 
-  A call that does not fit its line in a narrow window is laid out over
-  two lines of its own -- the running time on a continuation line
-  aligned under the call -- instead of running past the window edge and
-  wrapping into the next call's line.
+  A call that does not fit its line in a narrow window puts its count,
+  and if need be its block prefix, on a line of its own, instead of
+  running past the window edge and wrapping into the next call's line.
 
-  A call is formatted with the same function that formats it in the
-  confirmation prompt, so it looks the same before and while it runs.
   A synchronous tool that blocks Emacs is shown as it starts and stands
   still, since nothing can run meanwhile.
 

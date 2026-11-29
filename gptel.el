@@ -2622,6 +2622,31 @@ USE-MINIBUFFER is non-nil)."
 
 (defvar gptel-tool-result-duration)     ;Defined with the tool indicator below
 
+(defun gptel--tool-call-display-string (name args)
+  "Return the one-line text that shows a call to NAME with ARGS.
+
+This is the call as it appears in a tool call block header, and the
+indicator that shows the call while it runs uses it too, so that a
+running call and the block it becomes carry the same text.
+
+Arguments are printed with a limit on their length and on how deep
+they nest -- a call to a tool like `Write' carries a whole file --
+and newlines are flattened, because this ends up on one line."
+  (let ((print-length 6)
+        (print-level 4))
+    (string-replace
+     "\n" " "
+     (format "(%s %s)" name
+             (string-trim
+              (prin1-to-string
+               (cl-loop for (key value) on (ensure-list args) by #'cddr
+                        collect key
+                        collect (if (stringp value)
+                                    (truncate-string-to-width
+                                     value 200 nil nil "...")
+                                  value)))
+              "(" ")")))))
+
 (defun gptel--tool-call-duration-string (tool-call)
   "Return how long TOOL-CALL took, formatted for a tool call block header.
 
@@ -2687,8 +2712,7 @@ for tool call results.  INFO contains the state of the request."
                           (lambda (tu) (equal (plist-get tu :name) name))
                           (plist-get info :tool-use))))
                     (id (plist-get tool-use :id))
-                    (display-call (format "(%s %s)" name
-                                          (string-trim (prin1-to-string args) "(" ")")))
+                    (display-call (gptel--tool-call-display-string name args))
                     (call (prin1-to-string `(:name ,name :args ,args)))
                     (truncated-call
                      (string-replace "\n" " "
@@ -2706,9 +2730,13 @@ for tool call results.  INFO contains the state of the request."
                (if (derived-mode-p 'org-mode)
                    (concat
                     separator
-                    "#+begin_tool "
-                    truncated-call
-                    duration
+                    (propertize
+                     (concat "#+begin_tool " truncated-call duration)
+                     ;; The header's own line is fontified by Org; the tooltip
+                     ;; adds what does not fit there: when the call started and
+                     ;; the limit it ran under.
+                     'help-echo (or (gptel--tool-call-detail-string tool-use info)
+                                    (format "%s" name)))
                     (propertize
                      (org-escape-code-in-string (concat "\n" call "\n\n" result-final))
                      'gptel `(tool . ,id))
@@ -2719,7 +2747,9 @@ for tool call results.  INFO contains the state of the request."
                   separator
                   ;; TODO(tool) remove properties and strip instead of ignoring
                   (propertize (format "``` tool %s%s" truncated-call duration)
-                              'gptel 'ignore 'keymap gptel--markdown-block-map)
+                              'gptel 'ignore 'keymap gptel--markdown-block-map
+                              'help-echo (gptel--tool-call-detail-string
+                                          tool-use info))
                   (propertize
                    ;; TODO(tool) escape markdown in result
                    (concat "\n" call "\n\n" result-final)
@@ -2826,6 +2856,20 @@ shown and updated whenever a tool call starts or finishes, and it
 then shows the elapsed time without ticking."
   :type '(choice (number :tag "Seconds between refreshes")
                  (const :tag "No live updates" nil))
+  :group 'gptel)
+
+(defcustom gptel-tool-progress-spinner ["⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏"]
+  "Frames of the spinner shown in front of a running tool call.
+
+The indicator reproduces the header of the block a call will become,
+and the spinner is the one thing it adds: it marks the line as still
+being written, which the count cannot do on its own.  Frames are
+advanced once per `gptel-tool-progress-refresh-interval'.
+
+Set this to nil for no spinner.  The indicator then differs from the
+finished block only in its count."
+  :type '(choice (const :tag "No spinner" nil)
+                 (repeat :tag "Frames" (string :tag "Frame")))
   :group 'gptel)
 
 (defcustom gptel-tool-result-duration t
@@ -2947,32 +2991,53 @@ the text is combined with it rather than replaced."
         (setq pos next)))
     string))
 
+(defconst gptel--tool-progress-block-prefix "#+begin_tool "
+  "Text a running tool call starts with, matching its result block.
+
+The indicator is meant to look like the block that will replace it,
+so the same header text introduces both, see
+`gptel--display-tool-results'.")
+
+(defun gptel--tool-progress-block-face ()
+  "Return the face a tool call block header has in this buffer."
+  (if (derived-mode-p 'org-mode) 'org-block-begin-line 'shadow))
+
+(defun gptel--tool-progress-spinner-frame ()
+  "Return the spinner frame to show now, or nil for none.
+
+The frame is derived from the time rather than stored, so that
+refreshing the indicator needs no state of its own: every refresh
+within the same `gptel-tool-progress-refresh-interval' shows the same
+frame, and the next one advances it."
+  (when-let* ((frames gptel-tool-progress-spinner)
+              ((> (length frames) 0)))
+    (let ((step (or gptel-tool-progress-refresh-interval 1)))
+      ;; `elt' so that the option may be a vector or a list.
+      (elt frames (mod (floor (/ (float-time) (max 0.1 step)))
+                       (length frames))))))
+
 (defun gptel--tool-progress-call-string (tool-call info width)
-  "Return the line showing TOOL-CALL, truncated to WIDTH, from INFO.
+  "Return the call part of TOOL-CALL, truncated to WIDTH, from INFO.
 
-The call is formatted by `gptel--format-tool-call' -- the function
-the confirmation prompt uses -- so that the call looks the same
-while it runs as it did when it was about to run, and the same
-afterwards in the tool call block."
-  (gptel--tool-progress-face
-   (truncate-string-to-width
-    (string-trim
-     (gptel--format-tool-call (or (plist-get tool-call :name) "tool")
-                              (gptel--tool-progress-arg-values tool-call info)))
-    width 0 nil " ...)")))
-
-(defun gptel--tool-progress-start-string (tool-call)
-  "Return the time TOOL-CALL started, or nil if it has not started."
-  (when-let* ((started (plist-get tool-call :started))
-              ((numberp started)))
-    (propertize (format-time-string "%H:%M:%S" (seconds-to-time started))
-                'face 'shadow)))
+The call is shown by `gptel--tool-call-display-string' on the call's
+own arguments, which is what the result block's header carries, so
+that a running call and the block it becomes read the same.  INFO is
+not consulted: the arguments are shown as the model sent them,
+universal ones included."
+  (ignore info)
+  (truncate-string-to-width
+   (gptel--tool-call-display-string
+    (or (plist-get tool-call :name) "tool")
+    (plist-get tool-call :args))
+   width 0 nil " ...)"))
 
 (defun gptel--tool-progress-count-string (tool-call info)
   "Return how long TOOL-CALL has been running, and its limit, from INFO.
 
 The count reads \"43/120s\": the seconds elapsed out of the seconds
-allowed.  With no limit it is just the elapsed time, \"43s\"."
+allowed.  With no limit it is just the elapsed time, \"43s\".  It
+takes the place of the duration in the header of the block the call
+will become."
   (let* ((started (plist-get tool-call :started))
          (finished (plist-get tool-call :finished))
          (timeout (gptel--tool-progress-timeout tool-call info))
@@ -2988,6 +3053,39 @@ allowed.  With no limit it is just the elapsed time, \"43s\"."
                  'error
                'shadow)))))
 
+(defun gptel--tool-call-detail-string (tool-call &optional info)
+  "Return a description of TOOL-CALL's timing, for a tooltip.
+
+This is the part of a call's story that does not fit on its line:
+when it started, how long it took or has been running, and the limit
+it is under.  It is put on the `help-echo' property of the indicator
+and of the block header, so that the information is a mouse hover
+away, without adding text to the transcript.  INFO, when given, is
+the request state, and supplies the limit of a call that has not
+been dispatched yet."
+  (let* ((started (plist-get tool-call :started))
+         (finished (plist-get tool-call :finished))
+         (timeout (if (plist-member tool-call :timeout)
+                      (plist-get tool-call :timeout)
+                    (and info (gptel--tool-progress-timeout tool-call info))))
+         (parts
+          (delq nil
+                (list (and (numberp started)
+                           (format "started %s"
+                                   (format-time-string
+                                    "%H:%M:%S" (seconds-to-time started))))
+                      (and (numberp started)
+                           (format "%s %.0fs"
+                                   (if (numberp finished) "took" "running")
+                                   (max 0 (- (or finished (float-time)) started))))
+                      (and (numberp timeout) (> timeout 0)
+                           (format "limit %ds" (floor timeout)))
+                      (and (null timeout) "no limit")))))
+    (when parts
+      (format "%s: %s"
+              (or (plist-get tool-call :name) "tool")
+              (mapconcat #'identity parts ", ")))))
+
 (defconst gptel--tool-progress-indent "  "
   "Indentation of a tool call under the \"Running tools:\" heading.")
 
@@ -3000,67 +3098,74 @@ time moves to its own line instead.")
 (defun gptel--tool-progress-entry-lines (tool-call info width)
   "Return the lines that show TOOL-CALL alone, at most WIDTH columns wide.
 
-The start time comes first, then the call, then how long it has been
-running out of the time it is allowed.  When those do not fit on one
-line, the running time moves to a continuation line rather than
-letting the line run past the window: the call is what the reader is
-looking for, and a wrapped line would break the one-call-per-line
-layout for every other call as well."
-  (let* ((start (gptel--tool-progress-start-string tool-call))
+The line is the header of the block the call will become -- the
+spinner, `#+begin_tool', the call and the time it has been running --
+so that a running call and its result line up, and the reader sees
+the same thing before and after.  When the count does not fit, it
+moves to a continuation line rather than letting the line run past
+the window: the call is what the reader is looking for, and a wrapped
+line would break the one-call-per-line layout for every other call."
+  (let* ((face (gptel--tool-progress-block-face))
+         (spinner (gptel--tool-progress-spinner-frame))
          (count (gptel--tool-progress-count-string tool-call info))
-         (start-width (if start (1+ (string-width start)) 0))
+         (head (concat (if spinner (concat spinner " ") "")
+                       (propertize gptel--tool-progress-block-prefix 'face face)))
+         (head-width (string-width (substring-no-properties head)))
          (count-width (if count (1+ (string-width count)) 0))
-         (call-width (- width start-width count-width))
-         (call-only (- width start-width)))
-    (cond
-     ;; Everything fits on one line.
-     ((>= call-width gptel--tool-progress-min-width)
-      (list (mapconcat
-             #'identity
-             (delq nil (list start
-                             (gptel--tool-progress-call-string
-                              tool-call info call-width)
-                             count))
-             " ")))
-     ;; The call fits without the count: hang the count under it.
-     ((>= call-only gptel--tool-progress-min-width)
-      (list (mapconcat #'identity
-                       (delq nil (list start
-                                       (gptel--tool-progress-call-string
-                                        tool-call info call-only)))
-                       " ")
-            (concat (make-string start-width ?\s)
-                    (or count ""))))
-     ;; Not even that: give the call the whole width.
-     (t (list (gptel--tool-progress-call-string tool-call info width)
-              (mapconcat #'identity (delq nil (list start count)) " "))))))
+         (call-width (- width head-width count-width))
+         (call-only (- width head-width))
+         (align (make-string head-width ?\s))
+         (detail (gptel--tool-call-detail-string tool-call info)))
+    (cl-labels
+        ((line (&rest parts)
+           (propertize (mapconcat #'identity (delq nil parts) "")
+                       'help-echo detail)))
+      (cond
+       ;; The call and its count fit on one line.
+       ((>= call-width gptel--tool-progress-min-width)
+        (list (line head
+                    (propertize (gptel--tool-progress-call-string
+                                 tool-call info call-width)
+                                'face face)
+                    (and count " ")
+                    count)))
+       ;; The call fits without the count: hang the count beneath it.
+       ((>= call-only gptel--tool-progress-min-width)
+        (list (line head
+                    (propertize (gptel--tool-progress-call-string
+                                 tool-call info call-only)
+                                'face face))
+              (line align (or count ""))))
+       ;; Not even that: give the call the whole width, and keep the block
+       ;; prefix on its own line so that the call is what gets cut.
+       (t (list (line (propertize gptel--tool-progress-block-prefix 'face face))
+                (line (truncate-string-to-width
+                       (propertize (gptel--tool-progress-call-string
+                                    tool-call info width)
+                                   'face face)
+                       (max 1 (- width (string-width (or count ""))
+                                 (if count 1 0)))
+                       0 nil " ...)")
+                      (and count " ") count)))))))
 
 (defun gptel--tool-progress-string (tool-calls info)
   "Return the indicator text for TOOL-CALLS, from INFO.
 
-Each running call is shown as its start time, the call itself, and
-the seconds it has been running out of the seconds it is allowed:
+Each running call is shown the way its result block will look, with
+the time it has been running where the block carries the duration:
 
-    Running tool: 10:42:07 (Bash :command \"npm test\") 43/120s
+    ⠙ #+begin_tool (Bash :command \"npm test\") 43/120s
 
-Several running calls are listed one line each under a heading.  The
-heading is its own line and every call is formatted on its own, so a
-call that has to use a second line -- which happens in a narrow
-window, see `gptel--tool-progress-entry-lines' -- is laid out under
-itself instead of pushing into the neighbouring calls."
+A call is thus the same line before and after it returns, apart from
+the count, and is fontified with the face the block header has, see
+`gptel--tool-progress-block-face'.  Hovering it shows when it started
+and the limit it is under, see `gptel--tool-call-detail-string'.
+
+Several running calls are listed one line each under a heading, so
+that the reader knows the blocks they show are still being written."
   (let* ((multiple (cdr tool-calls))
-         ;; A single call is shown on the heading's own line, "Running tool:
-         ;; (...)", unless the window is too narrow for that: then the heading
-         ;; takes a line of its own like the plural form, rather than pushing
-         ;; the call past the window.
-         (inline (and (not multiple)
-                      (>= (- (window-width)
-                             (string-width "Running tool: ") 1)
-                          gptel--tool-progress-min-width)))
-         (heading (cond (multiple "Running tools:")
-                        (inline nil)
-                        (t "Running tool:")))
-         (prefix (if inline "Running tool: " gptel--tool-progress-indent))
+         (heading (and multiple "Running tools:"))
+         (prefix (if multiple gptel--tool-progress-indent ""))
          (pad (make-string (string-width prefix) ?\s))
          ;; Leave a column at the right so that the line does not reach the
          ;; window edge, where it would be truncated or continued.
