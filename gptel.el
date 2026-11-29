@@ -2982,13 +2982,35 @@ on every refresh of the indicator is fontified once.  Cleared with
 the indicator, see `gptel--clear-tool-progress', since the way Org
 fontifies a header can change with the buffer's settings.")
 
-(defconst gptel--tool-progress-fontify-modes
+(defcustom gptel-tool-progress-fontify-modes
   '(org-modern-mode org-modern-indent-mode org-indent-mode)
-  "Minor modes copied into the buffer that fontifies a block header.
+  "Minor modes to turn on in the buffer that fontifies a tool call header.
 
-These change how an Org buffer is drawn rather than how it is parsed,
-and a header has to be fontified the way the buffer it appears in is
-drawn, not the way a default Org buffer is.")
+The indicator shows a header fontified by Org in a throwaway buffer,
+which starts out with none of this buffer's minor modes.  A mode that
+draws block headers differently would therefore not show, so the ones
+listed here are turned on there, and the buffer-local values of their
+own options -- the variables whose names begin with the mode's name,
+\"org-modern-\" for `org-modern-mode' -- are carried over with them.
+A mode that is not installed is ignored, so listing one costs
+nothing.
+
+Add the mode of any other package that draws block headers, in the
+same way, to have the indicator follow it too."
+  :type '(repeat symbol)
+  :group 'gptel)
+
+(defun gptel--tool-progress-fontify-prefixes (modes)
+  "Return the variable name prefixes belonging to MODES.
+
+`org-modern-mode' owns the variables whose names start with
+\"org-modern-\", and so on: this is how a mode's options are found
+without naming the package they come from."
+  (cl-loop for mode in modes
+           for name = (symbol-name mode)
+           collect (if (string-suffix-p "-mode" name)
+                       (substring name 0 (- (length name) (length "-mode")))
+                     name)))
 
 (defconst gptel--tool-progress-fontify-variables
   '(font-lock-keywords
@@ -3020,39 +3042,56 @@ is returned with whatever properties fontification put on it --
 
 The fontification is Org's own, not gptel's imitation of it: a header
 is inserted as part of a block and fontified there, so a change in how
-Org draws block headers -- its keywords, its functions, `org-modern',
-a theme, anything that reaches a block header -- shows up here without
-gptel being told about it.  The buffer's own fontification state is
-carried over first, see `gptel--tool-progress-fontify-variables' and
-`gptel--tool-progress-fontify-modes', and `jit-lock' functions are run
-too, which `font-lock-ensure' alone does not do.
+Org draws block headers -- its keywords, its functions, a theme,
+anything that reaches a block header -- shows up here without gptel
+being told about it.  The buffer's own fontification state is carried
+over first -- its keywords, `jit-lock' functions, and the modes listed
+in `gptel-tool-progress-fontify-modes' with their options -- and
+`jit-lock' functions are run too, which `font-lock-ensure' alone does
+not do.
 
 What cannot be carried over is anything that does not live in the
 text: an overlay a package puts on a block header has no counterpart
 in a string, so a header drawn that way is shown unfontified."
   (or (cdr (assoc text gptel--tool-progress-fontified))
       (let* ((source (current-buffer))
+             ;; The modes this buffer has on, of those that draw headers.
+             (modes (cl-remove-if-not
+                     (lambda (mode)
+                       (and (fboundp mode)
+                            (boundp mode)
+                            (buffer-local-value mode source)))
+                     gptel-tool-progress-fontify-modes))
+             (prefixes (gptel--tool-progress-fontify-prefixes modes))
              (string
               (with-temp-buffer
                 (org-mode)
-                ;; Everything the buffer's fontification may depend on.
-                (dolist (cell (buffer-local-variables source))
-                  (when (and (consp cell)
-                             (string-prefix-p "org-modern" (symbol-name (car cell))))
-                    (set (make-local-variable (car cell)) (cdr cell))))
+                ;; The options of those modes, as this buffer has them: a
+                ;; buffer-local setting has to be the value the mode sees
+                ;; here, or the header is drawn differently.
+                (when prefixes
+                  (dolist (cell (buffer-local-variables source))
+                    (when (and (consp cell)
+                               (cl-some (lambda (prefix)
+                                          (string-prefix-p prefix
+                                                           (symbol-name (car cell))))
+                                        prefixes))
+                      (set (make-local-variable (car cell)) (cdr cell)))))
                 (dolist (var gptel--tool-progress-fontify-variables)
                   (when (local-variable-p var source)
                     (set (make-local-variable var) (buffer-local-value var source))))
-                (dolist (mode gptel--tool-progress-fontify-modes)
-                  (when (and (boundp mode)
-                             (buffer-local-value mode source))
+                (dolist (mode modes)
+                  (with-demoted-errors "gptel tool indicator: %S"
                     (funcall mode 1)))
                 ;; A header is fontified as part of a block, so give it one.
                 (insert text "\n#+end_tool\n")
                 (font-lock-ensure)
                 ;; `font-lock-ensure' runs the keywords; a package that
-                ;; fontifies with jit-lock instead needs this.
-                (when (fboundp 'jit-lock-fontify-now)
+                ;; fontifies with jit-lock instead needs this.  It is only
+                ;; called when there is a jit-lock function to run: with none,
+                ;; and no window showing the buffer, it signals.
+                (when (and (fboundp 'jit-lock-fontify-now)
+                           jit-lock-functions)
                   (with-demoted-errors "gptel tool indicator: %S"
                     (jit-lock-fontify-now (point-min) (point-max))))
                 (goto-char (point-min))
@@ -3068,9 +3107,9 @@ in a string, so a header drawn that way is shown unfontified."
   "Return the number of columns STRING occupies when displayed.
 
 Unlike `string-width', this accounts for the properties fontification
-adds: a header whose `#+begin_' is invisible, as `org-modern' makes
-it, takes up less room than its characters suggest, and the layout
-has to know that."
+adds: a header whose `#+begin_' part is made invisible, as
+`org-modern-block-name' does, takes up less room than its characters
+suggest, and the layout has to know that."
   (with-temp-buffer
     (insert string)
     (goto-char (point-max))
@@ -3170,8 +3209,8 @@ break the one-call-per-line layout for every other call."
          (name (or (plist-get tool-call :name) "tool"))
          (args (plist-get tool-call :args))
          (prefix gptel--tool-progress-block-prefix)
-         ;; What the prefix costs once fontified: `org-modern' can hide part
-         ;; of it, and the call has to be given the room that is really left.
+         ;; What the prefix costs once fontified: a mode may hide part of
+         ;; it, and the call has to be given the room that is really left.
          (prefix-width (gptel--tool-progress-width
                         (gptel--tool-progress-fontified (concat prefix name))))
          (head-width (+ prefix-width (if spinner 2 0)))
