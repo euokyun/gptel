@@ -2713,28 +2713,39 @@ see `gptel--tool-block-duration-minimum'."
 (defun gptel--tool-call-outcome (tool-call)
   "Return how TOOL-CALL ended, when it did not end cleanly.
 
-The value is one of `timed-out', `aborted' and `error', for a call
-that has no result of its own: it was cut off at its time limit, the
-request that made it ended before the call returned, or the tool
+The value is one of `timed-out', `aborted', `request-timed-out' and
+`error', for a call that has no result of its own: it was cut off at
+its time limit, the request that made it ended before the call
+returned, the request ran into `gptel-request-timeout', or the tool
 signalled instead of returning.  A call that is still running, and
 one that returned normally, both have none.
 
+`aborted' and `request-timed-out' both mean the request ended before
+the call returned, and both end it in the same terminal state: they
+are told apart because a limit firing is not the user giving up, and
+the block has to say which happened.  Neither is the `timed-out' of
+the first case, which is the call's own limit and arrives as its
+result.
+
 The keys this reads are recorded where each of those happens, see
-`gptel--call-tool' and `gptel--close-tool-blocks'; :error is
-deliberately not one of them, since gptel also sets it to mark a
-result for the backends that report failures to the model."
+`gptel--call-tool', `gptel--timeout-request' and
+`gptel--close-tool-blocks'; :error is deliberately not one of them,
+since gptel also sets it to mark a result for the backends that report
+failures to the model."
   (cond ((plist-get tool-call :timed-out) 'timed-out)
         ((plist-get tool-call :aborted) 'aborted)
+        ((plist-get tool-call :request-timed-out) 'request-timed-out)
         ((plist-get tool-call :failed) 'error)))
 
 (defun gptel--tool-call-outcome-string (tool-call)
   "Return what became of a cut-short TOOL-CALL, for its block header.
 
 It takes the place of the duration, and is laid out like it:
-\"120s, timed out\", \"7s, aborted\", \"3s, error\".  A call whose
-duration is not shown, see `gptel-tool-result-duration', says only
-what became of it.  Either way the fate is marked with the `error'
-face, so that it is not read as a normal result at a glance."
+\"120s, timed out\", \"7s, aborted\", \"7s, request timed out\",
+\"3s, error\".  A call whose duration is not shown, see
+`gptel-tool-result-duration', says only what became of it.  Either
+way the fate is marked with the `error' face, so that it is not read
+as a normal result at a glance."
   (when-let* ((outcome (gptel--tool-call-outcome tool-call)))
     (concat (if-let* ((duration (gptel--tool-call-duration-string tool-call)))
                 (concat duration ", ")
@@ -2743,6 +2754,7 @@ face, so that it is not read as a normal result at a glance."
              (pcase outcome
                ('timed-out "timed out")
                ('aborted "aborted")
+               ('request-timed-out "request timed out")
                ('error "error"))
              'face 'error))))
 
@@ -2775,8 +2787,9 @@ face, so that it is not read as a normal result at a glance."
 ;;
 ;; A call that does not finish cleanly says so in its block.  It has three
 ;; ways not to finish, and each ends with the count replaced by the call's
-;; fate -- `120s, timed out', `7s, aborted', `3s, error' -- and the body
-;; holding what happened, see `gptel--tool-call-outcome-string':
+;; fate -- `120s, timed out', `7s, aborted', `7s, request timed out',
+;; `3s, error' -- and the body holding what happened, see
+;; `gptel--tool-call-outcome-string':
 ;;
 ;;   - it runs into its time limit: `gptel--call-tool' reports the timeout
 ;;     as the tool's result, so the block is filled in like any other;
@@ -2785,6 +2798,9 @@ face, so that it is not read as a normal result at a glance."
 ;;     itself, which never gets a block until its result is inserted whole;
 ;;   - the request ends first -- aborted, timed out, failed: no result will
 ;;     ever arrive, so `gptel--close-tool-blocks' closes the block itself.
+;;     A request that ran into `gptel-request-timeout' ends in the same
+;;     state as an aborted one, and its calls say "request timed out": a
+;;     limit fired, and the user did not give up on the call.
 ;;
 ;; The last is why blocks have to be closed from the request's terminal
 ;; states as well as from the result path: an aborted call leaves a block
@@ -3280,38 +3296,65 @@ what became of the call rather than being left blank."
 Called when the request ends, one way or another: a call that was
 running when its request was aborted, timed out or failed will not get
 a result, so its block is closed here rather than left as a header
-pointing at nothing.  The header stops counting and says the call was
-aborted, the body says why, see
+pointing at nothing.  The header stops counting and says what stopped
+the call -- it was aborted, or the request ran out of time, see
+`gptel--tool-call-outcome' -- the body says why, see
 `gptel--tool-block-cut-short-result', and the call is given a :result,
 so that nothing looks for one afterwards.
 
 A block that is gone from the buffer, or that has been edited out of
 shape, is left alone: the text there is the user's, and this only ever
 writes into a block it still recognizes as its own, see
-`gptel--tool-block-intact-p'."
+`gptel--tool-block-intact-p'.
+
+Writing into a block can fail, and a failure is demoted to a message:
+this runs from `gptel--fsm-transition', i.e. inside gptel's process
+filter and before the terminal handlers, so a signal here would leave
+the request half-ended -- the state machine terminal, the handlers that
+clean up after it never run.  A block that stays empty is worth less
+than a request that cannot be ended.  The header is written on its own
+when the body cannot be, so the one thing a closed block has to say is
+said anyway."
   (when (listp info)
-    (let ((result (gptel--tool-block-cut-short-result info)))
+    (let ((result (gptel--tool-block-cut-short-result info))
+          (timed-out (plist-get info :request-timed-out)))
       (dolist (tool-call (plist-get info :tool-use))
         (when (and (gptel--tool-call-running-p tool-call)
                    (markerp (plist-get tool-call :block-header))
                    (buffer-live-p (marker-buffer
                                    (plist-get tool-call :block-header))))
-          (with-current-buffer (marker-buffer
-                                (plist-get tool-call :block-header))
-            ;; Before the header is written: the fate is what it says.
-            (plist-put tool-call :aborted t)
-            (plist-put tool-call :finished (float-time))
-            (unless (gptel--tool-block-fill
-                     tool-call
-                     (gptel--tool-block-body-string
-                      (plist-get tool-call :name) (plist-get tool-call :args)
-                      (plist-get tool-call :id) result)
-                     info)
-              ;; The body could not be written -- the block lost its end
-              ;; line, say -- but a header that stops counting and says
-              ;; what became of the call is still worth having.
-              (gptel--tool-block-rewrite-header tool-call info 'finished)))
-          (plist-put tool-call :result result))))))
+          ;; Before the block is written: the fate is what its header says.
+          ;; A request that ran into `gptel-request-timeout' ends in ABRT like
+          ;; an aborted one, so INFO is what tells them apart.
+          (if timed-out
+              (plist-put tool-call :request-timed-out t)
+            (plist-put tool-call :aborted t))
+          (plist-put tool-call :finished (float-time))
+          ;; Nothing looks for a result of this call again, whether or not
+          ;; the block below can be written.
+          (plist-put tool-call :result result)
+          (condition-case err
+              (with-current-buffer (marker-buffer
+                                    (plist-get tool-call :block-header))
+                (unless (condition-case err
+                            (gptel--tool-block-fill
+                             tool-call
+                             (gptel--tool-block-body-string
+                              (plist-get tool-call :name)
+                              (plist-get tool-call :args)
+                              (plist-get tool-call :id) result)
+                             info)
+                          (error
+                           (message "gptel: could not fill the block of a \
+tool call: %S" err)
+                           nil))
+                  ;; The body could not be written -- the block lost its end
+                  ;; line, say -- but a header that stops counting and says
+                  ;; what became of the call is still worth having.
+                  (gptel--tool-block-rewrite-header tool-call info 'finished)))
+            (error
+             (message "gptel: could not close the block of a tool call: %S"
+                      err))))))))
 
 (defun gptel--display-tool-results (tool-results info)
   "Insert TOOL-RESULTS into buffer.

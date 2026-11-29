@@ -3498,6 +3498,11 @@ that the request is aborted even when it is not tracked in
                    (format "Request timed out after %s seconds.  To change \
 the limit, see `gptel-request-timeout'." gptel-request-timeout)))
       (plist-put info :status "Request timed out")
+      ;; The request ends in ABRT, the same as an abort, but it is not one:
+      ;; a limit fired.  The blocks of the calls it had running say which of
+      ;; the two stopped them, see `gptel--tool-call-outcome', so that the
+      ;; reader and the model are not told the user gave up when a timer did.
+      (plist-put info :request-timed-out t)
       (with-demoted-errors "Callback error: %S"
         (let ((callback (plist-get info :callback)))
           (when (functionp callback) (funcall callback 'abort info))))

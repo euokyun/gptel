@@ -1512,7 +1512,7 @@ Tests passed: 42
 #+end_tool
 #+end_src
 
-A call that does not finish cleanly says so in the same place, in the header (=120s, timed out=, =7s, aborted=, =3s, error=) and in the body, which holds what became of it instead of a result.  This is the whole of the display: there is no other rendering of a running call in the buffer.
+A call that does not finish cleanly says so in the same place, in the header (=120s, timed out=, =7s, aborted=, =7s, request timed out=, =3s, error=) and in the body, which holds what became of it instead of a result.  =aborted= means the request ended before the call returned, =request timed out= that ~gptel-request-timeout~ ran out for the whole request, and =error= that the tool signalled.  This is the whole of the display: there is no other rendering of a running call in the buffer.
 
 A finished block is folded, and a running one is not.  Folding hides the block rather than toggling it, so a block you folded (or one folded by =org-fold-hide-block-all= in =gptel-mode-hook=) stays folded when its result arrives; =TAB= on the block opens it again.
 

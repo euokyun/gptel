@@ -83,8 +83,9 @@
   A call that does not finish cleanly says so in the header in place of
   the count, and in its body, which holds what became of it instead of a
   result: "120s, timed out" when it ran into its own limit, "7s, aborted"
-  when the request ended before the call returned -- you aborted it, it
-  timed out, or it failed -- and "3s, error" when the tool signalled.
+  when the request ended before the call returned -- you aborted it, or
+  it failed -- "7s, request timed out" when the request ran into
+  ~gptel-request-timeout~, and "3s, error" when the tool signalled.
 
   The block is folded once the call is over, and not before.  Folding
   hides the block rather than toggling it, so a block you have folded (or

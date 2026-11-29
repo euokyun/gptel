@@ -19,9 +19,13 @@
 ;; life: the block is in the buffer before the tool runs, its header counts
 ;; while the call runs and says how it ended, and its body is written once,
 ;; when the result is in.  A call that does not finish cleanly says so in
-;; the same block: it timed out, its request was aborted, its tool signed.
+;; the same block: it timed out, and the output it produced until then is
+;; in the body; its request was aborted, or ran into
+;; `gptel-request-timeout', which the block tells apart; its tool signed.
 ;; The fenced form, folding, the confirmation path and what a save in the
-;; middle of a call leaves on disk are covered too.
+;; middle of a call leaves on disk are covered too, as are the calls that
+;; never get a block of their own -- answered by a hook, or waiting for the
+;; user -- and the header a post-tool hook rewrites.
 ;;
 ;; No network and no LLM: the request state machine is hand-built, its
 ;; handlers are driven directly, and the tools are made for the test.
@@ -126,15 +130,16 @@ in these tests pass."
                            :description "a path"))
          plist))
 
-(defun gptel-tool-block-test-dispatch (buffer tools tool-use &rest extra)
-  "Dispatch TOOL-USE into BUFFER, from the TOOL state, and return its FSM.
+(defun gptel-tool-block-test-fsm (buffer tools tool-use &rest extra)
+  "Return a request state machine for TOOL-USE, in the TOOL state.
 
-TOOLS are the tool specs the calls name, and EXTRA is spliced into the
-request state as it is built, for the keys a test needs -- an :error
-saying why the request ends, say.  Nothing leaves the machine: the
-state is hand-built, its callback inserts into BUFFER the way a
-streamed response would, and the tools are the caller's own.  The FSM
-returned is in whatever state the calls took it to."
+BUFFER is where the request's response goes, TOOLS are the tool specs
+the calls name, and EXTRA is spliced into the request state as it is
+built, for the keys a test needs -- an :error saying why the request
+ends, say.  Nothing has run yet: a caller that wants the calls
+dispatched passes the state machine to `gptel--handle-tool-use', and one
+that wants to see what the request does when it ends without dispatching
+them does not."
   (with-current-buffer buffer
     (let* ((info (append
                   (list :buffer buffer
@@ -149,6 +154,19 @@ returned is in whatever state the calls took it to."
                                 :handlers gptel-tool-block-test-handlers
                                 :info info)))
       (setf (gptel-fsm-state fsm) 'TOOL)
+      fsm)))
+
+(defun gptel-tool-block-test-dispatch (buffer tools tool-use &rest extra)
+  "Dispatch TOOL-USE into BUFFER, from the TOOL state, and return its FSM.
+
+TOOLS are the tool specs the calls name, and EXTRA is spliced into the
+request state as it is built, for the keys a test needs -- an :error
+saying why the request ends, say.  Nothing leaves the machine: the
+state is hand-built, its callback inserts into BUFFER the way a
+streamed response would, and the tools are the caller's own.  The FSM
+returned is in whatever state the calls took it to."
+  (with-current-buffer buffer
+    (let ((fsm (apply #'gptel-tool-block-test-fsm buffer tools tool-use extra)))
       (gptel--handle-tool-use fsm)
       fsm)))
 
@@ -415,6 +433,37 @@ read it."
       (should (gptel-tool-block-test-balanced-p buf))
       (should (eq 'DONE (gptel-fsm-state fsm))))))
 
+(ert-deftest gptel-tool-block-test-timeout-partial ()
+  "The output a stopped call produced before its limit reaches its block.
+
+A timeout is reported as the call's result like any other, and what the
+tool salvaged is part of it: `gptel--call-tool' stops the call through
+the tool's `cancel' function and reports what it returned as the output
+produced up to the timeout, and `gptel--tool-timeout-string' puts that
+with the error instead of discarding it.  The block's body is where the
+model reads the result back from, so that is where it has to arrive.
+
+gptel-agent's Bash tool is the tool this is for -- `gptel-agent--cancel-
+bash' returns the killed command's output -- but the pieces are made for
+the test here, so that nothing waits on a subprocess to time out."
+  (gptel-tool-block-test-with-buffer nil
+    (let* ((tool (gptel-tool-block-test-tool
+                  "Half" (lambda (_cb _path) 'fake-handle)
+                  :async t :timeout 1
+                  :cancel (lambda (handle)
+                            (when handle "half the build log"))))
+           (fsm (gptel-tool-block-test-dispatch
+                 buf (list tool)
+                 (list (list :id "p1" :name "Half" :args '(:path "p"))))))
+      (sleep-for 1.4)                   ;let the limit run out
+      (let ((block (gptel-tool-block-test-block buf)))
+        (should (string-match-p "timed out after 1 seconds" block))
+        (should (string-match-p "Output before the timeout:" block))
+        (should (string-match-p "half the build log" block)))
+      (should (string-suffix-p "timed out" (gptel-tool-block-test-header buf)))
+      (should (gptel-tool-block-test-balanced-p buf))
+      (should (eq 'DONE (gptel-fsm-state fsm))))))
+
 (ert-deftest gptel-tool-block-test-abort ()
   "A call whose request ends first gets a closed block, saying so.
 
@@ -449,6 +498,45 @@ given a result so nothing waits for one, and the block is balanced."
       (should-not (buffer-local-value 'gptel--tool-blocks buf))
       (should-not (buffer-local-value 'gptel--tool-block-timer buf)))))
 
+(ert-deftest gptel-tool-block-test-request-timeout ()
+  "A request that ran out of time says so in its calls' blocks.
+
+`gptel--timeout-request' ends the request in ABRT, the state an abort
+leaves it in, so the blocks of its calls used to say the user had given
+up on them.  What fired was a limit, and the block says which: \"7s,
+request timed out\".  The body carries the reason gptel recorded, which
+names the limit and the option that sets it, and the call is not marked
+`:timed-out' -- that is the call's own limit, and it arrives as the
+call's result."
+  (gptel-tool-block-test-with-buffer nil
+    (let* ((gptel-request-timeout 30)
+           (tool (gptel-tool-block-test-tool
+                  "Slow" (lambda (_cb _path) nil) :async t :timeout 600))
+           (fsm (gptel-tool-block-test-dispatch
+                 buf (list tool)
+                 (list (list :id "r1" :name "Slow" :args '(:path "p")))))
+           (call (car (plist-get (gptel-fsm-info fsm) :tool-use))))
+      (should (gptel--tool-call-running-p call))
+      (should (string-match-p "/600s\\'" (gptel-tool-block-test-header buf)))
+      ;; The request's limit fires, not the call's: the call had 600s left.
+      (gptel--timeout-request fsm)
+      (should (eq 'ABRT (gptel-fsm-state fsm)))
+      (should (plist-get call :request-timed-out))
+      (should-not (plist-get call :aborted))
+      (should-not (plist-get call :timed-out))
+      (let ((header (gptel-tool-block-test-header buf)))
+        (should (string-suffix-p "request timed out" header))
+        (should-not (string-match-p "aborted" header))
+        (should-not (string-match-p "/600s\\'" header)))
+      (should (string-match-p "did not finish"
+                              (gptel-tool-block-test-block buf)))
+      (should (string-match-p "Request timed out after 30 seconds"
+                              (gptel-tool-block-test-block buf)))
+      (should (gptel-tool-block-test-balanced-p buf))
+      (should (plist-get call :result))
+      (should-not (buffer-local-value 'gptel--tool-blocks buf))
+      (should-not (buffer-local-value 'gptel--tool-block-timer buf)))))
+
 (ert-deftest gptel-tool-block-test-tool-signals ()
   "A tool that signals gets an error block, and the request moves on.
 
@@ -475,6 +563,197 @@ duration, and marks it so that it is not read as a normal result."
                       (get-text-property (1- (cdr bounds)) 'face)))))
       (should (gptel-tool-block-test-balanced-p buf))
       (should (eq 'DONE (gptel-fsm-state fsm))))))
+
+(ert-deftest gptel-tool-block-test-close-protected ()
+  "Closing the block of a call never signals, whatever the block it finds.
+
+`gptel--close-tool-blocks' runs from `gptel--fsm-transition' -- inside
+gptel's process filter and before the terminal handlers -- so a signal
+from its buffer writes would leave the request half-ended: terminal,
+with the handlers that clean up after it never run.  The writes are
+demoted to messages instead, and a block that cannot be filled in still
+gets its header written, so the one thing a closed block has to say is
+said anyway."
+  ;; A body the user typed into is not overwritten, but the header is
+  ;; closed: the fallback the fill already had.
+  (gptel-tool-block-test-with-buffer nil
+    (let* ((tool (gptel-tool-block-test-tool
+                  "Slow" (lambda (_cb _path) nil) :async t :timeout 600))
+           (fsm (gptel-tool-block-test-dispatch
+                 buf (list tool)
+                 (list (list :id "x1" :name "Slow" :args '(:path "p")))))
+           (call (car (plist-get (gptel-fsm-info fsm) :tool-use))))
+      (with-current-buffer buf
+        (goto-char (gptel-tool-block-test-line-of buf "#+end_tool"))
+        (forward-line -1)
+        (insert "typed by the user"))
+      (gptel--fsm-transition fsm 'ABRT)
+      (should (eq 'ABRT (gptel-fsm-state fsm)))
+      (should (string-suffix-p "aborted" (gptel-tool-block-test-header buf)))
+      (should (string-match-p "typed by the user"
+                              (gptel-tool-block-test-text buf)))
+      (should (string-match-p "#\\+end_tool\n\\'"
+                              (gptel-tool-block-test-text buf)))
+      (should (plist-get call :result))))
+  ;; A fill that signals is a message, not a signal: the header is
+  ;; written anyway, and the request ends.
+  (gptel-tool-block-test-with-buffer nil
+    (let* ((tool (gptel-tool-block-test-tool
+                  "Slow" (lambda (_cb _path) nil) :async t :timeout 600))
+           (fsm (gptel-tool-block-test-dispatch
+                 buf (list tool)
+                 (list (list :id "x2" :name "Slow" :args '(:path "p")))))
+           (call (car (plist-get (gptel-fsm-info fsm) :tool-use))))
+      (cl-letf (((symbol-function 'gptel--tool-block-fill)
+                 (lambda (&rest _) (error "the block could not be written"))))
+        (should (progn (gptel--fsm-transition fsm 'ABRT) t)))
+      (should (eq 'ABRT (gptel-fsm-state fsm)))
+      (should (string-suffix-p "aborted" (gptel-tool-block-test-header buf)))
+      (should (plist-get call :result))
+      (should-not (gptel--tool-call-running-p call))
+      (should-not (buffer-local-value 'gptel--tool-blocks buf))
+      (should-not (buffer-local-value 'gptel--tool-block-timer buf)))))
+
+(ert-deftest gptel-tool-block-test-close-killed-buffer ()
+  "A call whose buffer is killed while it runs ends without a signal.
+
+Killing the buffer detaches the markers the call holds, so there is
+nowhere left to write its block -- and no block to find: the buffer
+took it.  The request still has to end, which it does: the blocks are
+skipped, and the terminal handler skips the buffer it can see is gone
+rather than signalling from inside the process filter."
+  (gptel-tool-block-test-with-buffer nil
+    (let* ((tool (gptel-tool-block-test-tool
+                  "Slow" (lambda (_cb _path) nil) :async t :timeout 600))
+           (fsm (gptel-tool-block-test-dispatch
+                 buf (list tool)
+                 (list (list :id "x3" :name "Slow" :args '(:path "p"))))))
+      (gptel-tool-block-test-quit buf)
+      (should-not (buffer-live-p buf))
+      (should (progn (gptel--fsm-transition fsm 'ABRT) t))
+      (should (eq 'ABRT (gptel-fsm-state fsm))))))
+
+;;;; A request that ends with nothing dispatched
+
+(ert-deftest gptel-tool-block-test-nothing-to-close ()
+  "A call with no block of its own leaves no empty one when the request ends.
+
+Two kinds of call are never dispatched, and so never get a block at the
+moment the others do:
+
+- a call a `gptel-pre-tool-call-functions' hook answers itself: it does
+  not run, and it is given its result before any block is inserted for
+  it, so its block is inserted whole, with the answer already in it,
+  when the results are displayed;
+- a call waiting for the user's confirmation, which is stamped and shown
+  only when it is accepted, see `gptel--accept-tool-calls'.
+
+Neither is running as far as `gptel--tool-call-running-p' is concerned,
+so `gptel--close-tool-blocks' passes them by: what it closes is a block
+that is counting, and these have none.  A request that ends with one of
+them in hand therefore leaves no header over an empty body -- the block a
+hook answered keeps its answer, and the call held back has no block at
+all -- and nothing signals."
+  ;; Answered by a pre-tool hook, as the TPRE handler runs it.
+  (gptel-tool-block-test-with-buffer nil
+    (let* ((tool (gptel-tool-block-test-tool
+                  "Answered" (lambda (_path) (error "the tool must not run"))
+                  :async nil))
+           (call (list :id "n1" :name "Answered" :args '(:path "p")))
+           (fsm (gptel-tool-block-test-fsm buf (list tool) (list call))))
+      (with-current-buffer buf
+        (setq-local gptel-pre-tool-call-functions
+                    (list (lambda (&rest _) (list :result "answered by a hook")))))
+      (gptel--handle-pre-tool fsm)
+      (should (equal "answered by a hook" (plist-get call :result)))
+      (should-not (gptel--tool-call-running-p call))
+      (should-not (plist-get call :started))
+      ;; The block that is there is the whole one, with the answer in it.
+      (should (string-match-p "answered by a hook"
+                              (gptel-tool-block-test-block buf)))
+      (should (gptel-tool-block-test-balanced-p buf))
+      (should (progn (gptel--fsm-transition fsm 'ABRT) t))
+      (should (eq 'ABRT (gptel-fsm-state fsm)))
+      (should-not (plist-get call :aborted))
+      (should-not (string-match-p "aborted\\|did not finish"
+                                  (gptel-tool-block-test-text buf)))
+      (should (string-match-p "answered by a hook"
+                              (gptel-tool-block-test-block buf)))
+      (should (gptel-tool-block-test-balanced-p buf))
+      (should-not (buffer-local-value 'gptel--tool-blocks buf))))
+  ;; Held back for confirmation: no stamp, no block, nothing to close.
+  (gptel-tool-block-test-with-buffer nil
+    (let* ((gptel-confirm-tool-calls t)
+           (tool (gptel-tool-block-test-tool
+                  "Confirm" (lambda (_path) (error "the tool must not run"))
+                  :async nil))
+           (call (list :id "n2" :name "Confirm" :args '(:path "p")))
+           (fsm (gptel-tool-block-test-dispatch buf (list tool) (list call))))
+      (should (plist-get (gptel-fsm-info fsm) :tool-pending))
+      (should-not (plist-get call :started))
+      (should-not (gptel-tool-block-test-header buf))
+      ;; The user aborts while the prompt is still up.
+      (should (progn (gptel--fsm-transition fsm 'ABRT) t))
+      (should (eq 'ABRT (gptel-fsm-state fsm)))
+      (should-not (plist-get call :aborted))
+      (should-not (gptel-tool-block-test-header buf))
+      (should-not (buffer-local-value 'gptel--tool-blocks buf))
+      (should-not (buffer-local-value 'gptel--tool-block-timer buf)))))
+
+;;;; A result a post-tool hook replaced
+
+(ert-deftest gptel-tool-block-test-post-tool-header ()
+  "A header rewritten after a post-tool hook says how long the call took.
+
+`gptel-post-tool-call-functions' run after the call has ended, so after
+its block's header was finalized: a hook that replaces a result, or
+turns the call into an error, has to have that shown in the block, and
+the header is written again.  Written with the same fate the call ended
+with -- the duration of the call, plus what the header says when a hook
+has made it an error -- and not with the count, which is what the call
+was left at when the hook ran, or a duration of its own making."
+  ;; A result the hook replaces: the header keeps the call's duration.
+  (gptel-tool-block-test-with-buffer nil
+    (let ((tool (gptel-tool-block-test-tool
+                 "Slow" (lambda (_path) (sleep-for 1.05) "original-out")
+                 :async nil :timeout 30)))
+      (with-current-buffer buf
+        (setq-local gptel-post-tool-call-functions
+                    (list (lambda (&rest _)
+                            (list :result "rewritten by the hook")))))
+      (let ((fsm (gptel-tool-block-test-dispatch
+                  buf (list tool)
+                  (list (list :id "o1" :name "Slow" :args '(:path "p"))))))
+        (let ((header (gptel-tool-block-test-header buf)))
+          (should (string-match-p
+                   "\\`#\\+begin_tool (Slow :path \"p\") [0-9]+s\\'" header))
+          (should-not (string-match-p "/30s" header)))
+        (should (string-match-p "rewritten by the hook"
+                                (gptel-tool-block-test-block buf)))
+        (should-not (string-match-p "original-out"
+                                    (gptel-tool-block-test-block buf)))
+        (should (eq 'DONE (gptel-fsm-state fsm))))))
+  ;; A call the hook blocks: the header gains the fate, keeps the duration.
+  (gptel-tool-block-test-with-buffer nil
+    (let ((tool (gptel-tool-block-test-tool
+                 "Slow" (lambda (_path) (sleep-for 1.05) "original-out")
+                 :async nil :timeout 30)))
+      (with-current-buffer buf
+        (setq-local gptel-post-tool-call-functions
+                    (list (lambda (&rest _)
+                            (list :block "blocked by the hook")))))
+      (let ((fsm (gptel-tool-block-test-dispatch
+                  buf (list tool)
+                  (list (list :id "o2" :name "Slow" :args '(:path "p"))))))
+        (let ((header (gptel-tool-block-test-header buf)))
+          (should (string-match-p
+                   "\\`#\\+begin_tool (Slow :path \"p\") [0-9]+s, error\\'"
+                   header))
+          (should-not (string-match-p "/30s" header)))
+        (should (string-match-p "blocked by the hook"
+                                (gptel-tool-block-test-block buf)))
+        (should (gptel-tool-block-test-balanced-p buf))
+        (should (eq 'DONE (gptel-fsm-state fsm)))))))
 
 ;;;; The confirmation path
 
