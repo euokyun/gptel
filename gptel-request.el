@@ -2589,9 +2589,11 @@ has ended with state %S."
         ;; is modified by side effect.
         ;; FIXME: Make the implicit addition to :tool-use explicit
         (plist-put tool-call :result result)) ;for the LLM
-      ;; Drop the call from the running tool indicator, if one is shown.  Do
-      ;; this before the FSM transition below, which inserts the tool result
-      ;; block at the position the indicator is anchored to.
+      ;; Drop the call from the running tool indicator, if one is shown, and
+      ;; from the list of blocks whose header is being ticked.  Do this before
+      ;; the FSM transition below, which fills the call's block in: a header
+      ;; that is still ticking would be rewritten with a count over the
+      ;; duration.
       ;;
       ;; The indicator itself is part of gptel's buffer UI, which
       ;; `gptel-request' does not need to be loaded with.
