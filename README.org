@@ -1837,10 +1837,7 @@ Other Emacs clients for LLMs prescribe the format of the interaction (a comint s
 | =gptel-markdown-validate-link= | Function to validate links to include with queries             |
 | =gptel-confirm-tool-calls=     | Confirm all tool calls?                                        |
 | =gptel-include-tool-results=   | Include tool results in the LLM response?                      |
-| =gptel-tool-progress-indicator= | Show the tool calls that are still running in the buffer      |
-| =gptel-tool-progress-refresh-interval= | Seconds between updates of their elapsed time          |
-| =gptel-tool-progress-spinner=  | Spinner frames shown in front of a running tool call           |
-| =gptel-tool-progress-fontify-modes= | Modes to turn on while fontifying a header              |
+| =gptel-tool-block-refresh-interval= | Seconds between updates of a running call's elapsed time   |
 | =gptel-tool-result-duration=   | Show how long each tool call took in its result block          |
 | =gptel-tool-timeout=            | Seconds to allow a single tool call to run                    |
 | =gptel-tool-max-result-chars=   | Longest tool result to send to the LLM                        |

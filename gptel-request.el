@@ -64,8 +64,8 @@
 (declare-function gptel--transform-apply-preset "gptel")
 (declare-function gptel--insert-response "gptel")
 (declare-function gptel-curl--stream-insert-response "gptel")
-(declare-function gptel--update-tool-progress "gptel")
-(declare-function gptel--clear-tool-progress "gptel")
+(declare-function gptel--insert-tool-blocks "gptel")
+(declare-function gptel--stop-tool-blocks "gptel")
 (declare-function gptel--close-tool-blocks "gptel")
 (declare-function gptel--tool-block-finish-header "gptel")
 (declare-function gptel-make-openai "gptel-openai")
@@ -2023,12 +2023,12 @@ what it actually got, see `gptel--tool-clamp-notice'."
 TOOL-SPEC is the tool being called and TOOL-CALL the plist
 describing the call, see `gptel--tool-call-set-limits'.
 
-This is called where the call is dispatched, and by a UI that
-shows the call running -- the tool indicator in gptel does, and it
-has to render before the call is made, or a synchronous tool would
-only be shown after it had already finished.  The first stamp
-wins: a call's duration is measured from the moment it was
-dispatched, whichever of the two got there first."
+This is called where the call is dispatched, and by the confirmation
+path, which runs the calls the user accepted, one at a time: the
+block a call is shown in has to be in the buffer before the call is
+made, or a synchronous tool would only be shown after it had already
+finished.  The first stamp wins: a call's duration is measured from
+the moment it was dispatched, whichever of the two got there first."
   (gptel--tool-call-set-limits tool-spec tool-call)
   (unless (plist-member tool-call :started)
     (plist-put tool-call :started (float-time))))
@@ -2443,8 +2443,8 @@ stay finished.  Assigning nil to the state here instead would make
       ;; a result, and its block would otherwise be left as a header over an
       ;; empty body, counting for nobody.  This runs before the handlers, so
       ;; that a block is closed even if a handler cannot be -- the buffer the
-      ;; request was writing into may have been killed.  Like the indicator
-      ;; itself, this is gptel's buffer UI, which `gptel-request' does not
+      ;; request was writing into may have been killed.  Like the blocks
+      ;; themselves, this is gptel's buffer UI, which `gptel-request' does not
       ;; load.
       (when (fboundp 'gptel--close-tool-blocks)
         (when-let* ((info (gptel-fsm-info machine)))
@@ -2602,16 +2602,15 @@ has ended with state %S."
         ;; is modified by side effect.
         ;; FIXME: Make the implicit addition to :tool-use explicit
         (plist-put tool-call :result result)) ;for the LLM
-      ;; Drop the call from the running tool indicator, if one is shown, and
-      ;; from the list of blocks whose header is being ticked.  Do this before
-      ;; the FSM transition below, which fills the call's block in: a header
-      ;; that is still ticking would be rewritten with a count over the
-      ;; duration.
+      ;; Drop the call from the list of blocks whose header is being ticked.
+      ;; Do this before the FSM transition below, which fills the call's block
+      ;; in: a header that is still ticking would be rewritten with a count
+      ;; over the duration.
       ;;
-      ;; The indicator itself is part of gptel's buffer UI, which
+      ;; The blocks themselves are part of gptel's buffer UI, which
       ;; `gptel-request' does not need to be loaded with.
-      (when (fboundp 'gptel--update-tool-progress)
-        (gptel--update-tool-progress info))
+      (when (fboundp 'gptel--insert-tool-blocks)
+        (gptel--insert-tool-blocks info))
       ;; The call's block stops counting now, even when other calls in the same
       ;; message are still running: its header is final as soon as the call is,
       ;; and it says what became of the call -- a duration, a timeout, an
@@ -3002,8 +3001,11 @@ or completed.  It is ignored, see `gptel--process-tool-call'."
                                      pending-calls))
                       ;; Run the tool
                       (t (gptel--tool-call-mark-start tool-spec tool-call)
-                         (when (fboundp 'gptel--update-tool-progress)
-                           (gptel--update-tool-progress info))
+                         ;; The call's block is inserted before the tool runs,
+                         ;; so that a synchronous one is shown while it runs,
+                         ;; see `gptel--insert-tool-block'.
+                         (when (fboundp 'gptel--insert-tool-blocks)
+                           (gptel--insert-tool-blocks info))
                          (gptel--invoke-tool
                           tool-spec (gptel--map-tool-args tool-spec args)
                           process-tool-result tool-call)))))))
@@ -3057,7 +3059,7 @@ be injected into a conversation that is no longer being continued."
 
 (defun gptel--handle-post (fsm)
   "Run cleanup for `gptel-request' with FSM."
-  (gptel--clear-tool-progress (gptel-fsm-info fsm))
+  (gptel--stop-tool-blocks (gptel-fsm-info fsm))
   (when-let* ((info (gptel-fsm-info fsm))
               (post (plist-get info :post)))
     (mapc (lambda (f) (funcall f info)) post)))

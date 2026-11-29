@@ -202,6 +202,7 @@
 (declare-function hl-line-highlight "hl-line")
 
 (declare-function org-escape-code-in-string "org-src")
+(declare-function org-fold-hide-block-toggle "org-fold")
 (declare-function gptel-org-set-topic "gptel-org")
 (declare-function gptel-org--save-state "gptel-org")
 (declare-function gptel-org--restore-state "gptel-org")
@@ -597,8 +598,16 @@ Otherwise move ARG times, defaulting to 1."
           (funcall goto-prefix-end)
         (funcall goto-prefix-beg)))))
 
-(defun gptel-markdown-cycle-block ()
-  "Cycle code blocks in Markdown."
+(defun gptel-markdown-cycle-block (&optional fold)
+  "Cycle code blocks in Markdown.
+
+With FOLD non-nil, hide the block instead of toggling it, and make a
+new fold even if the block is hidden already: the fold that is there
+may have been made while the block was still being written, so that it
+no longer covers the block.  Folding a block that has just been
+written, see `gptel--fold-block-at', needs that -- a block the user has
+folded should not open because its result arrived -- while the TAB
+binding still toggles."
   (interactive)
   (save-excursion
     (forward-line 0)
@@ -621,14 +630,23 @@ Otherwise move ARG times, defaulting to 1."
         (goto-char start)
         (end-of-line)
         (pcase-let* ((`(,value . ,hide-ov)
-                      (get-char-property-and-overlay (point) 'invisible)))
-          (if (and hide-ov (eq value t))
-              (delete-overlay hide-ov)
+                      (get-char-property-and-overlay (point) 'invisible))
+                     (folded (and hide-ov (eq value t))))
+          (cond
+           (fold
+            (when folded (delete-overlay hide-ov))
+            (let ((ov (make-overlay (point) end)))
+              (overlay-put ov 'evaporate t)
+              (overlay-put ov 'invisible t)
+              (overlay-put ov 'before-string
+                           (propertize "..." 'face 'shadow))))
+           (folded (delete-overlay hide-ov))
+           (t
             (unless hide-ov (setq hide-ov (make-overlay (point) end)))
             (overlay-put hide-ov 'evaporate t)
             (overlay-put hide-ov 'invisible t)
             (overlay-put hide-ov 'before-string
-                         (propertize "..." 'face 'shadow))))))))
+                         (propertize "..." 'face 'shadow)))))))))
 
 (defsubst gptel--annotate-link (ov link-status)
   "Annotate link overlay OV according to LINK-STATUS.
@@ -1684,7 +1702,7 @@ that variable."
 This is the case unless the caller of `gptel-request' supplied its
 own `:callback', as `gptel-rewrite' and the `Agent' tool do.  Their
 responses are not inserted as text, so they have no insertion point
-to insert a tool call block -- or an indicator for it -- at."
+to insert a tool call block at."
   (memq (plist-get info :callback)
         '(gptel--insert-response gptel-curl--stream-insert-response)))
 
@@ -1735,7 +1753,7 @@ No state transition here since that's handled by the process sentinels."
          ;; start-marker may have been moved if :buffer was read-only
          (gptel-buffer (marker-buffer start-marker)))
     (gptel--close-unterminated-blocks info 'completed)
-    (gptel--clear-tool-progress info)
+    (gptel--stop-tool-blocks info)
     ;; The user may have killed the buffer while the request ran: there is
     ;; then nothing left to update, and nowhere to run the hooks.
     (when (buffer-live-p gptel-buffer)
@@ -1777,7 +1795,7 @@ Perform UI updates and run post-response hooks.  Nothing is reported
 if the buffer FSM was writing into is gone: the error is recorded in
 the request state, but there is no status line to show it in and no
 hooks to run there."
-  (gptel--clear-tool-progress (gptel-fsm-info fsm))
+  (gptel--stop-tool-blocks (gptel-fsm-info fsm))
   (when-let* ((info (gptel-fsm-info fsm))
               (error-data (plist-get info :error))
               (gptel-buffer (plist-get info :buffer))
@@ -1822,7 +1840,7 @@ hooks to run there."
 
 Nothing is done if the buffer FSM was writing into is gone: there is
 no status line to update and no hooks to run in it."
-  (gptel--clear-tool-progress (gptel-fsm-info fsm))
+  (gptel--stop-tool-blocks (gptel-fsm-info fsm))
   (when-let* ((info (gptel-fsm-info fsm))
               (gptel-buffer (plist-get info :buffer))
               ;; The user may have killed the buffer while the request ran.
@@ -1983,7 +2001,14 @@ Also run the request-local :post-tool functions."
                            '(gptel tools)
                            (format "Tool %s: Could not replace tool results" name)))
                          ;; Update results sent to LLM
-                         (plist-put tool-call :result result))))))))))))
+                         (plist-put tool-call :result result)
+                         ;; The call's block header was written when the call
+                         ;; returned, which is before the hooks ran: write it
+                         ;; again, so that a call a hook has turned into an
+                         ;; error says so in its block.  The body follows the
+                         ;; result, see `gptel--display-tool-results', and
+                         ;; takes the one the hook left.
+                         (gptel--tool-block-finish-header tool-call))))))))))))
     (when post-tool
       (mapc (lambda (f) (funcall f info)) (plist-get info :post-tool))
       (plist-put info :post-tool nil))))
@@ -2639,15 +2664,14 @@ USE-MINIBUFFER is non-nil)."
           (overlay-put ov 'keymap gptel-tool-call-actions-map)
           prompt-ov)))))
 
-(defvar gptel-tool-result-duration)     ;Defined with the tool indicator below
+(defvar gptel-tool-result-duration)     ;Defined with the tool block options below
 
 (defun gptel--tool-call-display-string (name args &optional width)
   "Return the one-line text that shows a call to NAME with ARGS.
 
-This is the call as it appears in a tool call block header, and the
-indicator that shows the call while it runs uses it too, so that a
-running call and the block it becomes carry the same text.  WIDTH,
-when given, truncates the result.
+This is the call as it appears in a tool call block header, so that a
+call and the block it goes into carry the same text.  WIDTH, when
+given, truncates the result.
 
 Arguments are printed with a limit on their length and on how deep
 they nest -- a call to a tool like `Write' carries a whole file --
@@ -2676,16 +2700,16 @@ TOOL-CALL is the plist describing the call, see
 `gptel--tool-call-mark-start'; it is nil when gptel cannot find the
 call.  The string is empty when the duration is not wanted, see
 `gptel-tool-result-duration', when it is not known, or when the
-call finished before the indicator would have shown it at all, see
-`gptel--tool-progress-duration-minimum'."
+call finished before its header would have been ticked even once,
+see `gptel--tool-block-duration-minimum'."
   (let ((started (plist-get tool-call :started))
         (finished (plist-get tool-call :finished)))
     (when (and gptel-tool-result-duration
                (numberp started)
                (numberp finished))
       (let ((elapsed (max 0 (- finished started))))
-        (when (>= elapsed (gptel--tool-progress-duration-minimum))
-          (format " %s" (gptel--tool-progress-duration elapsed)))))))
+        (when (>= elapsed (gptel--tool-block-duration-minimum))
+          (format " %s" (gptel--tool-block-duration elapsed)))))))
 
 (defun gptel--tool-call-outcome (tool-call)
   "Return how TOOL-CALL ended, when it did not end cleanly.
@@ -2766,6 +2790,15 @@ face, so that it is not read as a normal result at a glance."
 ;; The last is why blocks have to be closed from the request's terminal
 ;; states as well as from the result path: an aborted call leaves a block
 ;; that nothing else will ever fill.
+;;
+;; A finished block is folded, and a running one is not: folding is what
+;; happens to a block once the result is in, and a block that is still being
+;; written would otherwise fold under the reader as the body arrives.  What
+;; folds it is `gptel--fold-block-at', which hides the block rather than
+;; toggling it, so that a block the user (or `org-fold-hide-block-all' in
+;; `gptel-mode-hook') folded while the call ran does not open when the result
+;; arrives, and which drops the fold that is there first, because a fold made
+;; while the body was still empty does not cover the body.
 
 (defun gptel--tool-call-running-p (tool-call)
   "Return non-nil if TOOL-CALL has been dispatched and has not returned."
@@ -2778,8 +2811,14 @@ face, so that it is not read as a normal result at a glance."
 A call is added when its block is inserted, see
 `gptel--insert-tool-block', and dropped when it returns or its block
 goes, see `gptel--tool-block-tick'.  The calls hold the block's own
-markers, so the tick needs neither the request state nor the overlay
-to find them.")
+markers, so the tick needs no request state to find them.")
+
+(defvar-local gptel--tool-block-timer nil
+  "Timer updating the headers of the running tool call blocks in this buffer.
+
+The timer is one-shot and re-arms itself, see `gptel--tool-block-tick':
+a timer whose buffer is gone therefore fires once more and stops,
+instead of running on in the background.")
 
 (defun gptel--tool-block-included-p (tool info)
   "Return non-nil if TOOL's call belongs in the buffer, according to INFO.
@@ -2829,7 +2868,7 @@ which keeps it out of what gptel sends to the LLM."
   "Return the propertized header line of TOOL-CALL's block, from INFO.
 
 The line ends with how long the call has been running while it runs,
-see `gptel--tool-progress-count-string', and, once it has returned,
+see `gptel--tool-block-count-string', and, once it has returned,
 with how long it took, see `gptel--tool-call-duration-string', or with
 what became of it when it did not finish cleanly, see
 `gptel--tool-call-outcome-string'.  FINISHED says that it has
@@ -2844,7 +2883,7 @@ it."
                              (or (gptel--tool-call-outcome-string tool-call)
                                  (gptel--tool-call-duration-string tool-call)
                                  "")
-                           (if-let* ((count (gptel--tool-progress-count-string
+                           (if-let* ((count (gptel--tool-block-count-string
                                              tool-call info)))
                                (concat " " count)
                              "")))))
@@ -2892,8 +2931,7 @@ from any other `#+begin_tool' that happens to be where the markers
 point: what is written into a block is resolved through the text, and
 text outlives the block it belonged to -- a revert, a `erase-buffer',
 or a copy of the block elsewhere leaves a marker and a matching line
-behind.  The overlay that shows a running call is identified the same
-way, by being the overlay object itself, see `gptel--tool-progress-tick'.")
+behind.")
 
 (defun gptel--tool-block-intact-p (tool-call)
   "Return non-nil if TOOL-CALL's block is still in the current buffer.
@@ -3030,7 +3068,11 @@ TOOL-CALL's block has to still be in the current buffer and still look
 like a tool call block; BODY is the text of its body, see
 `gptel--tool-block-body-string'.  Return non-nil if the block was
 filled in, nil if it is gone, in which case the caller inserts the
-block itself."
+block itself.
+
+The block is complete once the body is in, so this is where it is
+folded, see `gptel--fold-block-at': the call has returned, or has been
+given up on, and its block will not be written to again."
   (when (and tool-call
              (gptel--tool-block-intact-p tool-call)
              (gptel--tool-block-end-p tool-call))
@@ -3052,7 +3094,38 @@ block itself."
           (set-marker body-start beg)
           (set-marker body-end (point))))
       (plist-put tool-call :block-filled t)
+      (gptel--fold-block-at (plist-get tool-call :block-end))
       t)))
+
+(defun gptel--fold-block-at (pos)
+  "Fold the block that ends at POS, if POS ends one.
+
+POS is the position of the end line of a tool call block, or of the
+line after it: a tool call's block is folded once the call is over,
+and only then -- a block that is still being written is left open, so
+that the reader sees its body arrive.
+
+The fold is applied, not toggled: a block the user has closed stays
+closed when its result arrives, and one the user has opened is folded
+once, when the call is over.  A fold that is already there is dropped
+and applied again, because it may have been applied while the body was
+still empty, in which case it no longer covers the block -- and hiding
+a block that Org already holds folded does not repair that."
+  (ignore-errors
+    (save-excursion
+      (goto-char pos)
+      (forward-line -1)
+      (if (derived-mode-p 'org-mode)
+          (when (looking-at-p "^#\\+end_tool")
+            ;; `org-fold-hide-block-toggle' arrived in Org 9.6, with the
+            ;; folding it belongs to.  Its FORCE argument takes `off', to
+            ;; show the block, or anything else, to hide it.
+            (if (fboundp 'org-fold-hide-block-toggle)
+                (progn (org-fold-hide-block-toggle 'off t)
+                       (org-fold-hide-block-toggle t t))
+              (org-cycle)))
+        (when (looking-at-p "^```")
+          (gptel-markdown-cycle-block 'fold))))))
 
 (defun gptel--insert-tool-block (tool-call info)
   "Insert an empty tool call block for TOOL-CALL into INFO's response buffer.
@@ -3072,7 +3145,7 @@ be shown in the buffer anyway."
              (gptel--tool-call-running-p tool-call)
              (not (markerp (plist-get tool-call :block-header)))
              (gptel--tool-block-included-p
-              (gptel--tool-progress-tool-spec tool-call info) info))
+              (gptel--tool-block-tool-spec tool-call info) info))
     (let* ((anchor (or (plist-get info :tracking-marker)
                        (plist-get info :position)))
            (buffer (and (markerp anchor) (marker-buffer anchor)))
@@ -3120,31 +3193,46 @@ be shown in the buffer anyway."
                 (setq marker (copy-marker block-end))
                 (plist-put info :tracking-marker marker))
               (set-marker-insertion-type marker nil))
+            ;; A block inside an open reasoning block is part of it: keep the
+            ;; reasoning marker with the tracking marker, so that reasoning
+            ;; that arrives while the call runs continues the block it is in
+            ;; instead of starting another one after the tool call.
+            (when (and (eq (plist-get info :reasoning-block) 'in)
+                       (markerp (plist-get info :reasoning-marker)))
+              (move-marker (plist-get info :reasoning-marker) block-end))
             (unless (memq tool-call gptel--tool-blocks)
               (push tool-call gptel--tool-blocks))
-            (gptel--tool-progress-schedule)
+            (gptel--tool-block-schedule)
             t))))))
 
-(defun gptel--tool-block-tick ()
-  "Rewrite the header of every running tool call block in this buffer.
+(defun gptel--tool-block-tick (buffer)
+  "Tick BUFFER's running tool call blocks, then schedule the next tick.
 
-Return the number of blocks left with a call still running in them.  A
-call that has returned, or whose block is gone from the buffer, is
+Called by the timer armed in `gptel--tool-block-schedule'.  The header
+of every block whose call is still running is rewritten; the blocks of
+calls that have returned, or whose block is gone from the buffer, are
 dropped from the list: the first is the result block's business now,
-and there is nothing left to show for the second.
+and there is nothing left to show for the second.  No further tick is
+scheduled when none is left, which is what keeps a timer that outlived
+its request -- or its buffer -- from bringing the count back.
 
 The rewrite is silent, see `with-silent-modifications': it is the
 display of the call, not an edit of the response, and it runs once a
-second for as long as the call does."
-  (setq gptel--tool-blocks
-        (cl-remove-if-not
-         (lambda (tool-call)
-           (and (gptel--tool-call-running-p tool-call)
-                (gptel--tool-block-intact-p tool-call)))
-         gptel--tool-blocks))
-  (dolist (tool-call gptel--tool-blocks)
-    (gptel--tool-block-rewrite-header tool-call nil))
-  (length gptel--tool-blocks))
+second for as long as the call does.  Return the number of blocks left."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (setq gptel--tool-block-timer nil)
+      (setq gptel--tool-blocks
+            (cl-remove-if-not
+             (lambda (tool-call)
+               (and (gptel--tool-call-running-p tool-call)
+                    (gptel--tool-block-intact-p tool-call)))
+             gptel--tool-blocks))
+      (dolist (tool-call gptel--tool-blocks)
+        (gptel--tool-block-rewrite-header tool-call nil))
+      (when gptel--tool-blocks
+        (gptel--tool-block-schedule))
+      (length gptel--tool-blocks))))
 
 (defun gptel--tool-block-cut-short-result (info)
   "Return the result text for a call its request ended before.
@@ -3213,7 +3301,10 @@ The block of a call is normally already in the buffer, inserted when
 the call was dispatched, see `gptel--insert-tool-block': its header is
 finished off with the duration and its body is filled in.  When the
 block is gone -- the user deleted it, or the buffer was reverted -- the
-block is inserted whole, as it used to be."
+block is inserted whole, as it used to be.
+
+Either way the block is complete when this returns, so this is also
+where it ends up folded, see `gptel--fold-block-at'."
   (let* ((start-marker (plist-get info :position))
          (buffer (marker-buffer start-marker))
          (tool-marker (plist-get info :tool-marker))
@@ -3281,36 +3372,35 @@ block is inserted whole, as it used to be."
                         result))
                      (body (gptel--tool-block-body-string
                             name args (plist-get tool-use :id) result-final)))
-                (unless (gptel--tool-block-fill tool-use body info)
-                  ;; The block is gone from the buffer, so it is inserted whole,
-                  ;; as it used to be.
-                  ;;
-                  ;; TODO(tool) the fenced block is used for all front-ends but
-                  ;; Org.  At least escape markdown.
-                  (funcall
-                   (plist-get info :callback)
-                   (concat separator
-                           (gptel--tool-block-header-string tool-use info 'finished)
-                           body
-                           (gptel--tool-block-end-string))
-                   info
-                   'raw))
-                ;; tool-result insertion has updated the tracking marker
-                (unless tracking-marker
-                  (setq tracking-marker (plist-get info :tracking-marker)))
-                (if tool-marker
-                    (move-marker tool-marker tracking-marker)
-                  (setq tool-marker (copy-marker tracking-marker nil))
-                  (plist-put info :tool-marker tool-marker))
-                (ignore-errors             ;fold drawer
-                  (save-excursion
-                    (goto-char (or (plist-get tool-use :block-end)
-                                   tracking-marker))
-                    (forward-line -1)
-                    (if (derived-mode-p 'org-mode)
-                        (when (looking-at-p "^#\\+end_tool") (org-cycle))
-                      (when (looking-at-p "^```")
-                        (gptel-markdown-cycle-block))))))))))))
+                (let ((filled (gptel--tool-block-fill tool-use body info)))
+                  (unless filled
+                    ;; The block is gone from the buffer, so it is inserted
+                    ;; whole, as it used to be.
+                    ;;
+                    ;; TODO(tool) the fenced block is used for all front-ends
+                    ;; but Org.  At least escape markdown.
+                    (funcall
+                     (plist-get info :callback)
+                     (concat separator
+                             (gptel--tool-block-header-string
+                              tool-use info 'finished)
+                             body
+                             (gptel--tool-block-end-string))
+                     info
+                     'raw))
+                  ;; tool-result insertion has updated the tracking marker
+                  (unless tracking-marker
+                    (setq tracking-marker (plist-get info :tracking-marker)))
+                  (if tool-marker
+                      (move-marker tool-marker tracking-marker)
+                    (setq tool-marker (copy-marker tracking-marker nil))
+                    (plist-put info :tool-marker tool-marker))
+                  ;; A block that was filled in has been folded by the fill
+                  ;; itself; the one inserted whole above is folded here, once
+                  ;; the marker that ends it is in place.
+                  (unless filled
+                    (gptel--fold-block-at (or (plist-get tool-use :block-end)
+                                              tracking-marker)))))))))))
 
 (defun gptel--format-tool-call (name arg-values)
   "Format a tool call for display in the buffer.
@@ -3332,85 +3422,28 @@ NAME and ARG-VALUES are the name and arguments for the call."
                         arg-values " ")
              'font-lock-face 'font-lock-constant-face))))
 
-;;; Running tool indicator
+;;; The block as the running indicator
 ;;
 ;; A tool call is shown as the block it will become -- `#+begin_tool' in Org
 ;; buffers, a fenced block elsewhere -- and the block is inserted before the
 ;; tool runs, see `gptel--insert-tool-block'.  Its header line carries the
 ;; time the call has been running out of the limit it is subject to, and is
 ;; rewritten while the call runs; the body is filled in when it returns, see
-;; `gptel--display-tool-results'.  A call is thus shown twice over:
+;; `gptel--display-tool-results'.
 ;;
-;;   1. in the confirmation prompt, `gptel--display-tool-calls', before the
-;;      call is made,
-;;   2. in its block, from dispatch to result, and
-;;   3. in the overlay below the response, with a spinner, while it runs.
-;;
-;; (2) is the block itself: it is part of the transcript, it is what the
-;; result goes into, and it is what the user edits around.  (3) duplicates it
-;; outside the buffer text -- it can never disturb the Org block structure of
-;; the buffer, the next prompt, or gptel's stream parsing -- and is the
-;; leftover of an earlier design in which the block was only inserted once the
-;; tool had returned.  The two are meant to agree, and stage 3 of this work
-;; retires (3).
-(defcustom gptel-tool-progress-indicator t
-  "Whether to show the tool calls that are running in the buffer.
-
-When non-nil, gptel displays the tool calls that have not returned
-yet below the end of the response, with the spinner, the time each
-started, how long it has been running and the time limit it is
-subject to.  The calls are also shown in their own tool call blocks,
-which is not affected by this option: the block is where the result
-goes, and its header line carries the same count.
-
-The indicator is an overlay, so it is not part of the buffer
-text, is not sent to the LLM, and does not affect Org block
-structure or gptel's parsing of the buffer.  It is skipped in
-buffers where `gptel-mode' is off, and for requests that do not
-insert their response into a buffer, such as `gptel-rewrite' and
-the `Agent' tool -- see `gptel--response-inserting-p'.  Nothing
-is left behind if the request fails or is aborted.
-
-See also `gptel-tool-progress-refresh-interval' and
-`gptel-tool-result-duration'."
-  :type 'boolean
-  :group 'gptel)
-
-(defcustom gptel-tool-progress-refresh-interval 1
-  "Seconds between refreshes of the running tool indicator.
-
-While an asynchronous tool runs, Emacs is idle and this timer
-updates the elapsed time shown for it.  The time is shown in whole
-seconds, so making this shorter than a second gains nothing; make it
-longer if you would rather not have the indicator tick.
-
-A call that finishes within one refresh is not reported with a
-duration in its result block either, see
-`gptel-tool-result-duration': its call was never drawn running, and
-the whole-second count would read \"0s\".
-
-Set this to nil to disable the timer.  The counter in the block's
-header, and the overlay, are still shown and updated whenever a tool
-call starts or finishes, and they then show the elapsed time
-without ticking."
-  :type '(choice (number :tag "Seconds between refreshes")
-                 (const :tag "No live updates" nil))
-  :group 'gptel)
-
-(defcustom gptel-tool-progress-spinner ["⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏"]
-  "Frames of the spinner shown in front of a running tool call.
-
-The overlay reproduces the header of the block the call is shown in,
-and the spinner is the one thing it adds: it marks the line as still
-being written, which the count cannot do on its own.  Frames are
-advanced once per `gptel-tool-progress-refresh-interval'.
-
-Set this to nil for no spinner.  The overlay then differs from the
-block's header only in its position."
-  :type '(choice (const :tag "No spinner" nil)
-                 (repeat :tag "Frames" (string :tag "Frame")))
-  :group 'gptel)
-
+;; That block is the whole of the display, and the options below are about it:
+;; there is no second rendering of a running call outside the buffer text.  A
+;; running call used to be shown twice, in its block and in an overlay below
+;; the response that repeated the block's header with a spinner in front of
+;; it, because the block was only inserted once the result was in.  Now that
+;; the block is inserted when the call is dispatched, the overlay had nothing
+;; left to say: it showed the same line the header does, one line further
+;; down, and only while the response buffer was on screen.  The spinner went
+;; with it -- an animated character cannot go in the buffer text, where it
+;; would be saved to the file with the transcript, and the count already marks
+;; the line as one that is still being written.  What is left is what the
+;; block itself needs: the timer that ticks its header, the count the header
+;; shows while the call runs, and the duration it ends with.
 (defcustom gptel-tool-result-duration t
   "Whether to show how long each tool call took in its result block.
 
@@ -3420,7 +3453,7 @@ elsewhere -- ends with the call's duration, in whole seconds, like
 
     #+begin_tool (Bash :command \"npm test\") 12s
 
-Calls that took less than `gptel-tool-progress-refresh-interval'
+Calls that took less than `gptel-tool-block-refresh-interval'
 get no duration at all, since the time would read \"0s\".
 
 gptel strips these header lines before sending the buffer to the
@@ -3429,46 +3462,34 @@ the reader of the transcript and never reaches the model."
   :type 'boolean
   :group 'gptel)
 
-(defvar-local gptel--tool-progress-overlay nil
-  "Overlay showing the tool calls currently running in this buffer.")
+(defcustom gptel-tool-block-refresh-interval 1
+  "Seconds between updates of a running tool call block's header.
 
-(defvar-local gptel--tool-progress-timer nil
-  "Timer refreshing the running tool indicator in this buffer.
+While an asynchronous tool runs, Emacs is idle and this timer updates
+the elapsed time in the header of the block the call is shown in.  The
+time is shown in whole seconds, so making this shorter than a second
+gains nothing; make it longer if you would rather not have the header
+of a running call change under you.
 
-The timer is one-shot and re-arms itself, see
-`gptel--tool-progress-tick': a timer whose buffer is gone therefore
-fires once more and stops, instead of running on in the background.
-It ticks the block headers as well as the overlay.")
+A call that finishes within one interval is not reported with a
+duration in its block either, see `gptel-tool-result-duration': its
+header was never shown running, and the whole-second count would read
+\"0s\".
 
-(defun gptel--tool-progress-running (info)
-  "Return the tool calls in INFO that are running.
+Set this to nil to disable the timer.  The header of a running call is
+still written when the call starts and when it ends, and then shows the
+elapsed time without ticking."
+  :type '(choice (number :tag "Seconds between updates")
+                 (const :tag "No live updates" nil))
+  :group 'gptel)
 
-These are the calls that have been dispatched -- `:started' is
-recorded just before the tool runs -- and have not delivered a
-result yet.  A call waiting for the user to confirm it is not
-running, and is not included."
-  (cl-remove-if-not #'gptel--tool-call-running-p (plist-get info :tool-use)))
-
-(defun gptel--tool-progress-tool-spec (tool-call info)
+(defun gptel--tool-block-tool-spec (tool-call info)
   "Return the tool TOOL-CALL calls in INFO, or nil if it is unknown."
   (let ((name (plist-get tool-call :name)))
     (cl-find-if (lambda (spec) (equal (gptel-tool-name spec) name))
                 (plist-get info :tools))))
 
-(defun gptel--tool-progress-arg-values (tool-call info)
-  "Return the argument values of TOOL-CALL to display, from INFO.
-
-Only the arguments the tool declares are shown, in declaration
-order, the same way the confirmation prompt shows them: gptel's
-universal arguments (`timeout', `max_output_chars', see
-`gptel-tool-universal-args') are not the tool's own, and the limits
-they set are reported separately."
-  (let ((args (plist-get tool-call :args)))
-    (if-let* ((spec (gptel--tool-progress-tool-spec tool-call info)))
-        (gptel--map-tool-args spec args)
-      (map-values args))))
-
-(defun gptel--tool-progress-duration (seconds)
+(defun gptel--tool-block-duration (seconds)
   "Return SECONDS, a number, as a short duration string.
 
 Whole seconds only, and never in minutes: a tool call is not measured
@@ -3476,20 +3497,20 @@ precisely enough for a decimal, and \"163s\" is both shorter to read
 and easier to compare with a limit than \"2m43s\"."
   (format "%ds" (floor seconds)))
 
-(defun gptel--tool-progress-duration-minimum ()
+(defun gptel--tool-block-duration-minimum ()
   "Return the shortest duration worth reporting, in seconds.
 
-A call that finished before the indicator could have been refreshed
-once is not worth a duration: the picture the user saw never showed
-it running, and rounding it to whole seconds would report \"0s\".
-This is `gptel-tool-progress-refresh-interval', or one second when
-live updates are off."
-  (or (and (numberp gptel-tool-progress-refresh-interval)
-           (> gptel-tool-progress-refresh-interval 0)
-           gptel-tool-progress-refresh-interval)
+A call that finished before the header of its block could have been
+ticked once is not worth a duration: the picture the user saw never
+showed it running, and rounding it to whole seconds would report
+\"0s\".  This is `gptel-tool-block-refresh-interval', or one second
+when live updates are off."
+  (or (and (numberp gptel-tool-block-refresh-interval)
+           (> gptel-tool-block-refresh-interval 0)
+           gptel-tool-block-refresh-interval)
       1))
 
-(defun gptel--tool-progress-timeout (tool-call info)
+(defun gptel--tool-block-timeout (tool-call info)
   "Return the time limit TOOL-CALL is subject to, or nil if it has none.
 
 The limit is the one recorded for the call, or, for a call that has
@@ -3497,172 +3518,10 @@ not been dispatched yet, the one it would get, see
 `gptel--tool-limit'."
   (if (plist-member tool-call :timeout)
       (plist-get tool-call :timeout)
-    (gptel--tool-limit (gptel--tool-progress-tool-spec tool-call info)
+    (gptel--tool-limit (gptel--tool-block-tool-spec tool-call info)
                        (plist-get tool-call :args) 'timeout)))
 
-(defconst gptel--tool-progress-block-prefix "#+begin_tool "
-  "Text a running tool call starts with, matching its result block.
-
-The indicator is meant to look like the block the call is shown in,
-so the same header text introduces both, see
-`gptel--tool-block-header-string'.")
-
-(defvar-local gptel--tool-progress-fontified nil
-  "Cache of header text fontified for this buffer.
-
-An alist keyed by the text that was fontified, so that a call shown
-on every refresh of the indicator is fontified once.  Cleared with
-the indicator, see `gptel--clear-tool-progress', since the way Org
-fontifies a header can change with the buffer's settings.")
-
-(defcustom gptel-tool-progress-fontify-modes
-  '(org-modern-mode org-modern-indent-mode org-indent-mode)
-  "Minor modes to turn on in the buffer that fontifies a tool call header.
-
-The indicator shows a header fontified by Org in a throwaway buffer,
-which starts out with none of this buffer's minor modes.  A mode that
-draws block headers differently would therefore not show, so the ones
-listed here are turned on there, and the buffer-local values of their
-own options -- the variables whose names begin with the mode's name,
-\"org-modern-\" for `org-modern-mode' -- are carried over with them.
-A mode that is not installed is ignored, so listing one costs
-nothing.
-
-Add the mode of any other package that draws block headers, in the
-same way, to have the indicator follow it too."
-  :type '(repeat symbol)
-  :group 'gptel)
-
-(defun gptel--tool-progress-fontify-prefixes (modes)
-  "Return the variable name prefixes belonging to MODES.
-
-`org-modern-mode' owns the variables whose names start with
-\"org-modern-\", and so on: this is how a mode's options are found
-without naming the package they come from."
-  (cl-loop for mode in modes
-           for name = (symbol-name mode)
-           collect (if (string-suffix-p "-mode" name)
-                       (substring name 0 (- (length name) (length "-mode")))
-                     name)))
-
-(defconst gptel--tool-progress-fontify-variables
-  '(font-lock-keywords
-    font-lock-keywords-only
-    font-lock-keywords-case-fold-search
-    font-lock-extra-managed-props
-    font-lock-syntactic-keywords
-    font-lock-syntactic-face-function
-    font-lock-multiline
-    jit-lock-functions)
-  "Fontification state copied into the buffer that fontifies a header.
-
-Any of these can be set buffer-locally to draw a block header
-differently -- by a package, or by a user's own configuration -- and
-the header is fontified in a fresh buffer, which starts with none of
-it.  Copying them is what makes the indicator show the header the
-buffer would show, rather than the header a default Org buffer
-would show.  Variables that are not buffer-local in the source are
-left alone: their global value is already right.")
-
-(defun gptel--tool-progress-fontified (text)
-  "Return TEXT fontified the way Org fontifies a block header in this buffer.
-
-TEXT is a tool call block header, e.g.
-\"#+begin_tool (Bash :command \\\"npm test\\\")\".  It is fontified in
-a throwaway Org buffer holding a complete block, and the header line
-is returned with whatever properties fontification put on it --
-`face', and also `invisible', `display' and the rest.
-
-The fontification is Org's own, not gptel's imitation of it: a header
-is inserted as part of a block and fontified there, so a change in how
-Org draws block headers -- its keywords, its functions, a theme,
-anything that reaches a block header -- shows up here without gptel
-being told about it.  The buffer's own fontification state is carried
-over first -- its keywords, `jit-lock' functions, and the modes listed
-in `gptel-tool-progress-fontify-modes' with their options -- and
-`jit-lock' functions are run too, which `font-lock-ensure' alone does
-not do.
-
-What cannot be carried over is anything that does not live in the
-text: an overlay a package puts on a block header has no counterpart
-in a string, so a header drawn that way is shown unfontified."
-  (or (cdr (assoc text gptel--tool-progress-fontified))
-      (let* ((source (current-buffer))
-             ;; The modes this buffer has on, of those that draw headers.
-             (modes (cl-remove-if-not
-                     (lambda (mode)
-                       (and (fboundp mode)
-                            (boundp mode)
-                            (buffer-local-value mode source)))
-                     gptel-tool-progress-fontify-modes))
-             (prefixes (gptel--tool-progress-fontify-prefixes modes))
-             (string
-              (with-temp-buffer
-                (org-mode)
-                ;; The options of those modes, as this buffer has them: a
-                ;; buffer-local setting has to be the value the mode sees
-                ;; here, or the header is drawn differently.
-                (when prefixes
-                  (dolist (cell (buffer-local-variables source))
-                    (when (and (consp cell)
-                               (cl-some (lambda (prefix)
-                                          (string-prefix-p prefix
-                                                           (symbol-name (car cell))))
-                                        prefixes))
-                      (set (make-local-variable (car cell)) (cdr cell)))))
-                (dolist (var gptel--tool-progress-fontify-variables)
-                  (when (local-variable-p var source)
-                    (set (make-local-variable var) (buffer-local-value var source))))
-                (dolist (mode modes)
-                  (with-demoted-errors "gptel tool indicator: %S"
-                    (funcall mode 1)))
-                ;; A header is fontified as part of a block, so give it one.
-                (insert text "\n#+end_tool\n")
-                (font-lock-ensure)
-                ;; `font-lock-ensure' runs the keywords; a package that
-                ;; fontifies with jit-lock instead needs this.  It is only
-                ;; called when there is a jit-lock function to run: with none,
-                ;; and no window showing the buffer, it signals.
-                (when (and (fboundp 'jit-lock-fontify-now)
-                           jit-lock-functions)
-                  (with-demoted-errors "gptel tool indicator: %S"
-                    (jit-lock-fontify-now (point-min) (point-max))))
-                (goto-char (point-min))
-                (buffer-substring (point-min) (line-end-position)))))
-        ;; Keep the cache from growing without bound in a long session.
-        (when (>= (length gptel--tool-progress-fontified) 20)
-          (setq gptel--tool-progress-fontified
-                (take 10 gptel--tool-progress-fontified)))
-        (push (cons text string) gptel--tool-progress-fontified)
-        string)))
-
-(defun gptel--tool-progress-width (string)
-  "Return the number of columns STRING occupies when displayed.
-
-Unlike `string-width', this accounts for the properties fontification
-adds: a header whose `#+begin_' part is made invisible, as
-`org-modern-block-name' does, takes up less room than its characters
-suggest, and the layout has to know that."
-  (with-temp-buffer
-    (insert string)
-    (goto-char (point-max))
-    (current-column)))
-
-(defun gptel--tool-progress-spinner-frame ()
-  "Return the spinner frame to show now, or nil for none.
-
-The frame is derived from the time rather than stored, so that
-refreshing the indicator needs no state of its own: every refresh
-within the same `gptel-tool-progress-refresh-interval' shows the same
-frame, and the next one advances it."
-  (when-let* ((frames gptel-tool-progress-spinner)
-              ((> (length frames) 0)))
-    (let ((step (or gptel-tool-progress-refresh-interval 1)))
-      ;; `elt' so that the option may be a vector or a list.
-      (elt frames (mod (floor (/ (float-time) (max 0.1 step)))
-                       (length frames))))))
-
-(defun gptel--tool-progress-count-string (tool-call info)
+(defun gptel--tool-block-count-string (tool-call info)
   "Return how long TOOL-CALL has been running, and its limit, from INFO.
 
 The count reads \"43/120s\": the seconds elapsed out of the seconds
@@ -3671,7 +3530,7 @@ takes the place of the duration in the header of the block the call
 will become."
   (let* ((started (plist-get tool-call :started))
          (finished (plist-get tool-call :finished))
-         (timeout (gptel--tool-progress-timeout tool-call info))
+         (timeout (gptel--tool-block-timeout tool-call info))
          (elapsed (and (numberp started)
                        (max 0 (floor (- (or finished (float-time)) started))))))
     (when elapsed
@@ -3689,16 +3548,15 @@ will become."
 
 This is the part of a call's story that does not fit on its line:
 when it started, how long it took or has been running, and the limit
-it is under.  It is put on the `help-echo' property of the indicator
-and of the block header, so that the information is a mouse hover
-away, without adding text to the transcript.  INFO, when given, is
-the request state, and supplies the limit of a call that has not
-been dispatched yet."
+it is under.  It is put on the `help-echo' property of the block
+header, so that the information is a mouse hover away, without adding
+text to the transcript.  INFO, when given, is the request state, and
+supplies the limit of a call that has not been dispatched yet."
   (let* ((started (plist-get tool-call :started))
          (finished (plist-get tool-call :finished))
          (timeout (if (plist-member tool-call :timeout)
                       (plist-get tool-call :timeout)
-                    (and info (gptel--tool-progress-timeout tool-call info))))
+                    (and info (gptel--tool-block-timeout tool-call info))))
          (parts
           (delq nil
                 (list (and (numberp started)
@@ -3717,247 +3575,73 @@ been dispatched yet."
               (or (plist-get tool-call :name) "tool")
               (mapconcat #'identity parts ", ")))))
 
-(defconst gptel--tool-progress-indent "  "
-  "Indentation of a tool call under the \"Running tools:\" heading.")
+(defun gptel--tool-block-unschedule ()
+  "Cancel the timer updating this buffer's tool call blocks, if any."
+  (when (timerp gptel--tool-block-timer)
+    (cancel-timer gptel--tool-block-timer))
+  (setq gptel--tool-block-timer nil))
 
-(defconst gptel--tool-progress-min-width 12
-  "Fewest columns to leave for a tool call before dropping the count.
+(defun gptel--tool-block-schedule ()
+  "Arrange for the next update of this buffer's tool call blocks."
+  (when (and gptel-tool-block-refresh-interval
+             (not (timerp gptel--tool-block-timer)))
+    (setq gptel--tool-block-timer
+          (run-at-time gptel-tool-block-refresh-interval nil
+                       #'gptel--tool-block-tick (current-buffer)))))
 
-Below this the call would be too short to recognize, so the running
-time moves to its own line instead.")
+(defun gptel--stop-tool-blocks (info)
+  "Stop ticking the tool call blocks of INFO's request.
 
-(defun gptel--tool-progress-entry-lines (tool-call info width)
-  "Return the lines that show TOOL-CALL alone, at most WIDTH columns wide.
+Called when the request ends, one way or another, and as soon as none
+of its calls is running any more: a call left running when its
+request is over -- aborted, or delivering into a request that has
+ended -- must not go on counting in its block.
 
-The line is the header of the block the call will become -- the
-spinner, `#+begin_tool', the call and the time it has been running --
-fontified by Org as this buffer is fontified, see
-`gptel--tool-progress-fontified', so that a running call and its
-result are drawn the same.  When the count does not fit, it moves to a
-continuation line rather than letting the line run past the window:
-the call is what the reader is looking for, and a wrapped line would
-break the one-call-per-line layout for every other call."
-  (let* ((spinner (gptel--tool-progress-spinner-frame))
-         (count (gptel--tool-progress-count-string tool-call info))
-         (name (or (plist-get tool-call :name) "tool"))
-         (args (plist-get tool-call :args))
-         (prefix gptel--tool-progress-block-prefix)
-         ;; What the prefix costs once fontified: a mode may hide part of
-         ;; it, and the call has to be given the room that is really left.
-         (prefix-width (gptel--tool-progress-width
-                        (gptel--tool-progress-fontified (concat prefix name))))
-         (head-width (+ prefix-width (if spinner 2 0)))
-         (count-width (if count (1+ (string-width count)) 0))
-         (call-width (- width head-width count-width))
-         (call-only (- width head-width))
-         (align (make-string head-width ?\s))
-         (detail (gptel--tool-call-detail-string tool-call info)))
-    (cl-labels
-        ((line (&rest parts)
-           (propertize (mapconcat #'identity (delq nil parts) "")
-                       'help-echo detail))
-         (header (call)
-           "The fontified block header for CALL, an argument string."
-           (gptel--tool-progress-fontified (concat prefix call))))
-      (cond
-       ;; The call and its count fit on one line.
-       ((>= call-width gptel--tool-progress-min-width)
-        (list (line (and spinner (concat spinner " "))
-                    (header (gptel--tool-call-display-string
-                             name args call-width))
-                    (and count " ")
-                    count)))
-       ;; The call fits without the count: hang the count beneath it.
-       ((>= call-only gptel--tool-progress-min-width)
-        (list (line (and spinner (concat spinner " "))
-                    (header (gptel--tool-call-display-string
-                             name args call-only)))
-              (line align (or count ""))))
-       ;; Not even that: give the call the whole width, and keep the block
-       ;; prefix on its own line so that the call is what gets cut.
-       (t (list (line (gptel--tool-progress-fontified prefix))
-                (line (gptel--tool-progress-fontified
-                       (gptel--tool-call-display-string
-                        name args
-                        (max 1 (- width (if count
-                                            (1+ (string-width count))
-                                          0)))))
-                      (and count " ") count)))))))
+The blocks themselves stay in the buffer, headers and all: they are
+the response, not a display of it, and their headers say where the
+call stands.  The response buffer is the one the response was inserted
+with, which is not necessarily `:buffer': a read-only `:buffer' is
+redirected to another buffer, see `gptel--handle-pre-insert'."
+  (when (listp info)
+    (let ((anchor (or (plist-get info :tracking-marker)
+                      (plist-get info :position))))
+      (when-let* ((buffer (or (and (markerp anchor) (marker-buffer anchor))
+                              (plist-get info :buffer))))
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer
+            (gptel--tool-block-unschedule)
+            (setq gptel--tool-blocks nil)))))))
 
-(defun gptel--tool-progress-string (tool-calls info)
-  "Return the indicator text for TOOL-CALLS, from INFO.
+(defun gptel--insert-tool-blocks (info)
+  "Insert the block of every tool call that is running in INFO.
 
-Each running call is shown the way its result block will look, with
-the time it has been running where the block carries the duration:
-
-    ⠙ #+begin_tool (Bash :command \"npm test\") 43/120s
-
-A call is thus the same line before and after it returns, apart from
-the count, and is fontified with the face the block header has, see
-`gptel--tool-progress-block-face'.  Hovering it shows when it started
-and the limit it is under, see `gptel--tool-call-detail-string'.
-
-Several running calls are listed one line each under a heading, so
-that the reader knows the blocks they show are still being written."
-  (let* ((multiple (cdr tool-calls))
-         (heading (and multiple "Running tools:"))
-         (prefix (if multiple gptel--tool-progress-indent ""))
-         (pad (make-string (string-width prefix) ?\s))
-         ;; Leave a column at the right so that the line does not reach the
-         ;; window edge, where it would be truncated or continued.
-         (width (max gptel--tool-progress-min-width
-                     (- (window-width) (string-width prefix) 1))))
-    (concat
-     (if heading
-         (concat (propertize heading 'face 'font-lock-string-face) "\n")
-       "")
-     (mapconcat
-      (lambda (tool-call)
-        (let ((lines (gptel--tool-progress-entry-lines tool-call info width)))
-          (concat prefix (car lines)
-                  (mapconcat (lambda (line) (concat "\n" pad line))
-                             (cdr lines) ""))))
-      tool-calls
-      "\n"))))
-
-(defun gptel--tool-progress-target (info)
-  "Return (BUFFER . POSITION) where INFO's tool indicator should go.
-
-The response buffer is the one that `:tracking-marker' (or
-`:position') points into, which is not necessarily `:buffer': a
-read-only `:buffer' is redirected to \"*LLM response*\", see
-`gptel--handle-pre-insert'."
-  (let ((anchor (or (plist-get info :tracking-marker)
-                    (plist-get info :position))))
-    (cons (or (and (markerp anchor) (marker-buffer anchor))
-              (plist-get info :buffer))
-          (and (markerp anchor) (marker-position anchor)))))
-
-(defun gptel--tool-progress-unschedule ()
-  "Cancel the timer refreshing this buffer's tool indicator and blocks, if any."
-  (when (timerp gptel--tool-progress-timer)
-    (cancel-timer gptel--tool-progress-timer))
-  (setq gptel--tool-progress-timer nil))
-
-(defun gptel--tool-progress-schedule ()
-  "Arrange for the next refresh of this buffer's tool indicator and blocks."
-  (when (and gptel-tool-progress-refresh-interval
-             (not (timerp gptel--tool-progress-timer)))
-    (setq gptel--tool-progress-timer
-          (run-at-time gptel-tool-progress-refresh-interval nil
-                       #'gptel--tool-progress-tick (current-buffer)))))
-
-(defun gptel--tool-progress-tick (buffer)
-  "Refresh the running tool indicator in BUFFER, then schedule the next tick.
-
-Both halves are refreshed: the header line of each tool call block,
-see `gptel--tool-block-tick', and the overlay that shows the same
-calls.  Nothing is refreshed, and no further tick is scheduled, when
-neither is left: the request they belonged to has ended.  That is what
-keeps a timer that outlived its request -- or its buffer -- from
-bringing the indicator back."
-  (when (buffer-live-p buffer)
-    (with-current-buffer buffer
-      (setq gptel--tool-progress-timer nil)
-      (let ((ov gptel--tool-progress-overlay))
-        (when (and (overlayp ov) (overlay-buffer ov))
-          (gptel--tool-progress-refresh (overlay-get ov 'info)))
-        (when (or (> (gptel--tool-block-tick) 0)
-                  (and (overlayp ov) (overlay-buffer ov)))
-          (gptel--tool-progress-schedule))))))
-
-(defun gptel--clear-tool-progress (info)
-  "Remove the running tool call indicator shown for INFO.
-
-The tool call blocks are left in the buffer: they are the response,
-not the indicator, and a request that ended takes their headers as
-they are."
-  (let ((buffer (car (gptel--tool-progress-target info))))
-    (when (buffer-live-p buffer)
-      (with-current-buffer buffer
-        (gptel--tool-progress-unschedule)
-        ;; Stop ticking the blocks: the request they belong to is over, and a
-        ;; call left running -- aborted, or delivering into a request that has
-        ;; ended -- must not go on counting.
-        (setq gptel--tool-blocks nil)
-        ;; The cache holds text fontified for this buffer, which is about to
-        ;; change its settings or its contents: drop it with the indicator.
-        (setq gptel--tool-progress-fontified nil)
-        (when (overlayp gptel--tool-progress-overlay)
-          (delete-overlay gptel--tool-progress-overlay)
-          (setq gptel--tool-progress-overlay nil))))))
-
-(defun gptel--tool-progress-refresh (info)
-  "Redraw the existing tool indicator for INFO and schedule its next tick.
-
-This never creates the indicator: an indicator that is gone means
-the request it showed is over, see `gptel--update-tool-progress'."
-  (let ((tool-calls (gptel--tool-progress-running info))
-        (ov gptel--tool-progress-overlay))
-    (if (null tool-calls)
-        (gptel--clear-tool-progress info)
-      (when (and (overlayp ov) (overlay-buffer ov))
-        (overlay-put ov 'after-string
-                     (concat (unless (and (> (overlay-start ov) (point-min))
-                                          (eq (char-before (overlay-start ov))
-                                              ?\n))
-                               "\n")
-                             (gptel--tool-progress-string tool-calls info)))
-        (gptel--tool-progress-schedule)))))
-
-(defun gptel--update-tool-progress (info)
-  "Show, update or remove the running tool call indicator for INFO.
-
-A tool call is shown in its block, which is inserted here, before the
-tool runs, and ticked while it does, see `gptel--tool-block-tick'.  On
-top of that the overlay lists the calls that are running, and is
-removed once none of them is.  INFO is the `gptel-request' state
-plist, see `gptel--handle-tool-use' and `gptel--process-tool-call'."
-  (let ((inserted
-         ;; The block is the call's own, not the overlay's: it is inserted
-         ;; even when `gptel-tool-progress-indicator' is off, because it is
-         ;; also where the result goes.
-         (cl-loop for tool-call in (gptel--tool-progress-running info)
-                  when (gptel--insert-tool-block tool-call info)
-                  count 1)))
-    (pcase-let* ((`(,buffer . ,pos) (gptel--tool-progress-target info))
-                 (running (and (buffer-live-p buffer)
-                               (gptel--response-inserting-p info)
-                               (buffer-local-value 'gptel-mode buffer)
-                               (buffer-local-value 'gptel-tool-progress-indicator
-                                                   buffer)
-                               (gptel--tool-progress-running info))))
-      (cond
-       ((null running)
-        ;; A block may still be ticking for a call the overlay does not
-        ;; show: the indicator is optional, the block's counter is not, and
-        ;; clearing here would stop it.
-        (unless (or (> inserted 0) (gptel--tool-progress-running info))
-          (gptel--clear-tool-progress info)))
-       (pos
-        (with-current-buffer buffer
-          (setq pos (min pos (point-max)))
-          (let ((ov (and (overlayp gptel--tool-progress-overlay)
-                         (eq (overlay-buffer gptel--tool-progress-overlay)
-                             buffer)
-                         gptel--tool-progress-overlay)))
-            (unless ov
-              (setq ov (make-overlay pos pos))
-              (setq gptel--tool-progress-overlay ov))
-            ;; The request state is how the refresh timer reaches the calls.
-            (overlay-put ov 'info info)
-            (move-overlay ov pos pos)
-            (gptel--tool-progress-refresh info))))
-       (t (gptel--clear-tool-progress info)))
-      ;; Refresh the display: synchronous tools run to completion without
-      ;; returning to the command loop, so the block and the indicator (like
-      ;; the mode line status for the tool call) would otherwise only be
-      ;; shown afterwards.
-      (when (and (or running (> inserted 0))
-                 (buffer-live-p buffer)
-                 (get-buffer-window buffer t))
-        (with-demoted-errors "gptel tool indicator: %S"
-          (redisplay))))))
+A call is shown in its block from the moment it is dispatched, see
+`gptel--insert-tool-block', so this is called just before a tool runs,
+and again as each call of a confirmed message starts.  A call whose
+block is already in the buffer is left alone.  INFO is the
+`gptel-request' state plist, see `gptel--handle-tool-use',
+`gptel--process-tool-call' and `gptel--accept-tool-calls'."
+  (let* ((running (cl-remove-if-not #'gptel--tool-call-running-p
+                                    (plist-get info :tool-use)))
+         (inserted (cl-loop for tool-call in running
+                            when (gptel--insert-tool-block tool-call info)
+                            count 1)))
+    (if (null running)
+        ;; No block of this request is left to tick, whether the request is
+        ;; over or is about to go on to another turn.
+        (gptel--stop-tool-blocks info)
+      ;; Refresh the display: a synchronous tool runs to completion without
+      ;; returning to the command loop, so the block (like the mode line
+      ;; status for the tool call) would otherwise only be shown afterwards.
+      (when (> inserted 0)
+        (let ((anchor (or (plist-get info :tracking-marker)
+                          (plist-get info :position))))
+          (when-let* ((buffer (and (markerp anchor)
+                                   (marker-buffer anchor))))
+            (when (and (buffer-live-p buffer)
+                       (get-buffer-window buffer t))
+              (with-demoted-errors "gptel tool block: %S"
+                (redisplay)))))))))
 
 (defun gptel--accept-tool-calls (&optional tool-calls ov)
   "Run pending tool-calls.
@@ -3995,13 +3679,14 @@ overlay in the query buffer."
                            (overlay-end prompt-ov)))))
       (delete-overlay ov))
     (message "Continuing query...")
-    ;; The calls are stamped and shown one at a time: the indicator has to
-    ;; exist before the call runs, or a synchronous tool would only be shown
-    ;; after it had finished.
+    ;; The calls are stamped and shown one at a time: the block of a call has
+    ;; to be in the buffer before the call runs, the same way it is for a call
+    ;; that was not confirmed, or a synchronous tool would only be shown after
+    ;; it had finished.
     (cl-loop for (tool-spec arg-plist process-tool-result tool-call) in tool-calls
              do (when tool-call
                   (gptel--tool-call-mark-start tool-spec tool-call))
-                (when info (gptel--update-tool-progress info))
+                (when info (gptel--insert-tool-blocks info))
                 (gptel--invoke-tool tool-spec
                                     (gptel--map-tool-args tool-spec arg-plist)
                                     process-tool-result tool-call))))

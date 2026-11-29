@@ -57,62 +57,41 @@
   reports the prompt to the LLM as the tool result instead, and ~ask~,
   which leaves prompts alone.
 
-- New option ~gptel-tool-progress-indicator~, non-nil by default.
-  gptel now shows the tool calls that are still running below the end
-  of the response, instead of leaving the tool call invisible until its
-  result block (=#+begin_tool=, or the Markdown equivalent) is inserted.
-  A running call is shown the way its result block will look, with the
-  time it has been running where the block carries the duration:
+- Tool calls are now shown in the block they will become -- =#+begin_tool=
+  in Org buffers, the fenced equivalent elsewhere -- from the moment they
+  are dispatched, instead of after they return.  The block's header line
+  carries the time the call has been running out of the limit it is
+  subject to, and is rewritten while it runs:
 
   #+begin_src
-  ⠙ #+begin_tool (Bash :command "npm test") 43/120s
+  #+begin_tool (Bash :command "npm test") 43/120s
+  #+end_tool
   #+end_src
 
-  The header is fontified by Org itself, as the buffer is fontified:
-  the indicator builds a real block in a throwaway Org buffer, lets
-  fontification do what it does, and shows the result.  So a header
-  drawn differently -- by Org, by ~org-modern~ where its
-  ~org-modern-block-name~ hides the =#+begin_= part, by a theme, by any
-  package whose keywords reach a block header -- shows the indicator
-  that way too, and a change in how that is done shows up without gptel
-  being told about it: the buffer's keywords, its =jit-lock= functions
-  and the modes in ~gptel-tool-progress-fontify-modes~, with their
-  options, are carried over before the header is fontified.  A mode
-  listed there that is not installed is ignored, so no package is a
-  dependency of the indicator, and a package that draws headers adds
-  its mode to the list.  What cannot be carried over is a header drawn
-  with an overlay rather than with text properties, since an overlay
-  has no counterpart in a string; such a header is shown unfontified.
-
-  The spinner in front of the header -- see
-  ~gptel-tool-progress-spinner~ -- is the one thing the finished block
-  does not have, since it marks the line as still being written.  A
-  call is thus the same line before and after it returns, apart from
-  the count.
+  A call is thus visible from the start, in the place it will keep, so a
+  synchronous tool is shown while it runs rather than after it has
+  finished.  The block is the only display of a running call: there is no
+  second rendering of it elsewhere in the buffer.
 
   The count turns to the error face when a call reaches its limit, and
-  reads just "43s" for a tool with no limit.  Hovering a running call,
-  or a finished block header, shows when the call started, how long it
-  ran or has been running, and the limit it was under, see
-  ~gptel--tool-call-detail-string~.
+  reads just "43s" for a tool with no limit.  Hovering a header shows when
+  the call started, how long it ran or has been running, and the limit it
+  was under, see ~gptel--tool-call-detail-string~.
 
-  A call that does not fit its line in a narrow window puts its count,
-  and if need be its block prefix, on a line of its own, instead of
-  running past the window edge and wrapping into the next call's line.
+  A call that does not finish cleanly says so in the header in place of
+  the count -- "120s, timed out", "7s, aborted", "3s, error" -- and the
+  body holds what became of it.
 
-  A synchronous tool that blocks Emacs is shown as it starts and stands
-  still, since nothing can run meanwhile.
+  The block is folded once the call is over, and not before.  Folding
+  hides the block rather than toggling it, so a block you have folded (or
+  one folded by ~org-fold-hide-block-all~ in ~gptel-mode-hook~) stays
+  folded when its result arrives.
 
-  The indicator is an overlay, so it is not part of the buffer text: it
-  is not sent to the LLM and cannot affect Org block structure or
-  gptel's parsing of the buffer.  Nothing is left behind if the request
-  fails or is aborted.
-
-- New option ~gptel-tool-progress-refresh-interval~, one second by
-  default, refreshing the elapsed time of the running tools while an
-  asynchronous one runs.  Times are shown in whole seconds, so there is
-  nothing to gain from a shorter interval; make it longer to have the
-  indicator tick less.  Set it to nil to stop the clock.
+- New option ~gptel-tool-block-refresh-interval~, one second by
+  default, updating the elapsed time in the header of a running call
+  while an asynchronous tool runs.  Times are shown in whole seconds, so
+  there is nothing to gain from a shorter interval; make it longer to
+  have the header change less often.  Set it to nil to stop the clock.
 
 - New option ~gptel-tool-result-duration~, non-nil by default, which
   ends the tool call block with how long the call took, in seconds:
@@ -126,7 +105,7 @@
   the limit at a glance and stays one word wide at any length.
 
   A call that finished within one refresh interval gets no duration:
-  the indicator never drew it running, and the count would read "0s",
+  its header was never drawn running, and the count would read "0s",
   which says less than nothing.
 
   These header lines are stripped before the buffer is sent to the LLM,
