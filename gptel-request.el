@@ -1797,7 +1797,9 @@ function is called for each call to compute it.  See
 Called with the value the asynchronous tool function returned when
 the call is abandoned -- because it timed out, or because its
 request ended -- so that a tool that owns a process or a buffer can
-clean it up.  See `gptel-make-tool', keyword :cancel."))
+clean it up.  When the call timed out, the string it returns, if
+any, is reported to the LLM as the output produced before the
+timeout.  See `gptel-make-tool', keyword :cancel."))
 
 (cl-defun gptel--make-tool-internal
     (&key function name description args async category confirm (include t)
@@ -2177,6 +2179,12 @@ running in the background:
                                          (funcall callback ...))))
    :cancel (lambda (proc) (when (processp proc) (delete-process proc))))
 
+When the call was abandoned because it timed out, CANCEL can return a
+string: gptel reports it to the LLM as the output the call produced
+before it was stopped, which is usually what the output of a slow
+build or test run is worth.  Return nil for a call that produced
+nothing:
+
 Here is an example definition:
 
   (gptel-make-tool
@@ -2515,6 +2523,16 @@ a request ends: nothing will collect those results any more."
     (dolist (key '(:tool-result :tool-use :error :http-status :reasoning :tokens))
       (when (plist-get req-info key)
         (plist-put req-info key nil)))
+    ;; `:reasoning-block' is not in the list above, and deliberately so: a
+    ;; model can keep reasoning across a tool call, so a block that is still
+    ;; open (the value `in') has to stay open for the next turn.  But `done'
+    ;; and `t' both mean this turn's reasoning is over.  Left in place, they
+    ;; make every later turn of the request drop its reasoning twice over:
+    ;; the backend's parser stops collecting it (`gptel-openai' checks the
+    ;; same key), so it is neither shown nor sent back with the tool results,
+    ;; and the user pays for it without seeing it.  Reset those.
+    (when (memq (plist-get req-info :reasoning-block) '(done t))
+      (plist-put req-info :reasoning-block nil))
     (funcall
      (if gptel-use-curl
          #'gptel-curl-get-response
@@ -2638,7 +2656,7 @@ whether or not they complete synchronously."
               "available.")
     (mapconcat #'gptel--to-string err " ")))
 
-(defun gptel--tool-timeout-string (name timeout &optional fate)
+(defun gptel--tool-timeout-string (name timeout &optional fate partial)
   "Return the tool result string reporting that tool NAME timed out at TIMEOUT.
 
 A timeout is reported to the LLM as the result of the tool call, not
@@ -2646,32 +2664,45 @@ as a signal and not as an aborted request, so that it can retry
 differently in the next turn.
 
 FATE says what became of the call, and defaults to `stopped':
-- `stopped', the call was cancelled by the tool, so its output is
-  gone;
+- `stopped', the call was cancelled by the tool, so it produced no
+  more output;
 - `abandoned', nothing could stop it, so it is still running and
   whatever it produces will be ignored;
 - `interrupted', it was a synchronous tool that Emacs interrupted in
   the middle of the call.
+
+PARTIAL, if non-nil, is the output the call had produced when it was
+stopped.  It is reported along with the timeout: a build that was
+killed at the limit has usually said a great deal by then, and can be
+diagnosed from that, where an empty result says nothing except that
+something was too slow.  A tool provides it by returning it from its
+`cancel' function, see `gptel-tool-cancel'.
 
 The message names both ways out -- a larger limit for an operation
 that legitimately needs longer, a narrower one otherwise -- since a
 model that is only told to narrow a slow build will keep splitting
 it instead of asking for the time it needs."
   (let* ((ceiling (gptel--tool-limit-ceiling 'timeout))
+         (partial (and (stringp partial) (not (string-empty-p partial))
+                       partial))
          (fate-text
           (pcase fate
             ('abandoned "and was abandoned; it is still running in the background, \
 and whatever it returns will be ignored")
             ('interrupted "and was interrupted; its partial output is not available")
-            (_ "and was stopped; its output was discarded")))
+            (_ (if partial
+                   "and was stopped; the output it produced up to then follows"
+                 "and was stopped; its output was discarded"))))
          (raise-text
           (if ceiling
               (format "If it legitimately needs longer, retry with a larger timeout \
 (up to %d seconds)" ceiling)
             "If it legitimately needs longer, retry with a larger timeout")))
-    (format "Error: tool \"%s\" timed out after %s seconds %s.  %s; otherwise \
+    (concat
+     (format "Error: tool \"%s\" timed out after %s seconds %s.  %s; otherwise \
 narrow the command or split the work into steps that finish sooner."
-            name timeout fate-text raise-text)))
+             name timeout fate-text raise-text)
+     (when partial (format "\n\nOutput before the timeout:\n\n%s" partial)))))
 
 (defun gptel--tool-clamp-notice (tool-call)
   "Return a note saying which limits gptel changed for TOOL-CALL.
@@ -2716,8 +2747,11 @@ The call is limited in time by the :timeout recorded on TOOL-CALL, see
   itself was aborted in the meantime, see `gptel--process-tool-call'.
   The call is also stopped, if the tool knows how: its `cancel'
   function is called with the handle the tool function returned, see
-  `gptel-tool-cancel'.  A tool without one keeps running in the
-  background, its result unread.
+  `gptel-tool-cancel'.  Whatever `cancel' returns is reported as the
+  output produced before the timeout, so that a stopped build or test
+  run is not thrown away along with the call.  A tool without a
+  `cancel' function keeps running in the background, its result
+  unread.
 - A synchronous tool is interrupted with `with-timeout', which only
   fires when the tool gives Emacs a chance to run timers: a tool
   waiting in `sleep-for', `accept-process-output' or a network wait is
@@ -2739,12 +2773,15 @@ aborted, see `gptel--cancel-tool-timers'."
          (delivered nil)
          (timer nil)
          (handle nil)
+         (settle (lambda ()
+                   "Take the call out of the tool's hands: mark it delivered."
+                   (setq delivered t)
+                   (when (timerp timer) (cancel-timer timer))
+                   (when tool-call (plist-put tool-call :timer nil))))
          (finish (lambda (&rest result)
                    "Deliver RESULT to DELIVER, at most once."
                    (unless delivered
-                     (setq delivered t)
-                     (when (timerp timer) (cancel-timer timer))
-                     (when tool-call (plist-put tool-call :timer nil))
+                     (funcall settle)
                      (apply deliver result))))
          (start (lambda ()
                   "Run the asynchronous tool, keeping the handle it returns."
@@ -2757,24 +2794,37 @@ aborted, see `gptel--cancel-tool-timers'."
          (on-timeout (lambda ()
                        "Abandon the call and report the timeout."
                        (unless delivered
-                         (let ((cancel (gptel-tool-cancel tool-spec)))
+                         ;; Settle first: stopping the call below can make the
+                         ;; tool's sentinel fire, and its late delivery must not
+                         ;; be the result that reaches DELIVER.
+                         (funcall settle)
+                         (let* ((cancel (gptel-tool-cancel tool-spec))
+                                ;; Stop what the tool left running, and keep
+                                ;; whatever it can salvage of the output: a
+                                ;; tool that can stop its call can usually say
+                                ;; what the call produced before it stopped,
+                                ;; see `gptel-tool-cancel'.
+                                (partial
+                                 (when (and cancel handle)
+                                   (with-demoted-errors
+                                       "gptel: could not stop a tool call: %S"
+                                     (funcall cancel handle)))))
                            (when tool-call
                              (plist-put tool-call :timed-out t)
                              ;; A timeout is an error result, so that backends
                              ;; that distinguish the two (Anthropic) mark it as
                              ;; such.
-                             (plist-put tool-call :error t))
-                           (funcall finish
-                                    (gptel--tool-timeout-string
-                                     name timeout
-                                     (cond ((not asyncp) 'interrupted)
-                                           (cancel 'stopped)
-                                           (t 'abandoned))))
-                           ;; Stop what the tool left running, if it can be
-                           ;; stopped.  Its own late delivery is ignored above.
-                           (when (and cancel tool-call)
-                             (gptel--abandon-tool-call
-                              (list :handle handle :cancel cancel))))))))
+                             (plist-put tool-call :error t)
+                             ;; The call is stopped, nothing is left to cancel.
+                             (plist-put tool-call :handle nil))
+                           (apply deliver
+                                  (list
+                                   (gptel--tool-timeout-string
+                                    name timeout
+                                    (cond ((not asyncp) 'interrupted)
+                                          (cancel 'stopped)
+                                          (t 'abandoned))
+                                    partial))))))))
     (condition-case err
         (cond
          ((not timed)
