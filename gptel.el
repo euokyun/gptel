@@ -2988,6 +2988,53 @@ allowed.  With no limit it is just the elapsed time, \"43s\"."
                  'error
                'shadow)))))
 
+(defconst gptel--tool-progress-indent "  "
+  "Indentation of a tool call under the \"Running tools:\" heading.")
+
+(defconst gptel--tool-progress-min-width 12
+  "Fewest columns to leave for a tool call before dropping the count.
+
+Below this the call would be too short to recognize, so the running
+time moves to its own line instead.")
+
+(defun gptel--tool-progress-entry-lines (tool-call info width)
+  "Return the lines that show TOOL-CALL alone, at most WIDTH columns wide.
+
+The start time comes first, then the call, then how long it has been
+running out of the time it is allowed.  When those do not fit on one
+line, the running time moves to a continuation line rather than
+letting the line run past the window: the call is what the reader is
+looking for, and a wrapped line would break the one-call-per-line
+layout for every other call as well."
+  (let* ((start (gptel--tool-progress-start-string tool-call))
+         (count (gptel--tool-progress-count-string tool-call info))
+         (start-width (if start (1+ (string-width start)) 0))
+         (count-width (if count (1+ (string-width count)) 0))
+         (call-width (- width start-width count-width))
+         (call-only (- width start-width)))
+    (cond
+     ;; Everything fits on one line.
+     ((>= call-width gptel--tool-progress-min-width)
+      (list (mapconcat
+             #'identity
+             (delq nil (list start
+                             (gptel--tool-progress-call-string
+                              tool-call info call-width)
+                             count))
+             " ")))
+     ;; The call fits without the count: hang the count under it.
+     ((>= call-only gptel--tool-progress-min-width)
+      (list (mapconcat #'identity
+                       (delq nil (list start
+                                       (gptel--tool-progress-call-string
+                                        tool-call info call-only)))
+                       " ")
+            (concat (make-string start-width ?\s)
+                    (or count ""))))
+     ;; Not even that: give the call the whole width.
+     (t (list (gptel--tool-progress-call-string tool-call info width)
+              (mapconcat #'identity (delq nil (list start count)) " "))))))
+
 (defun gptel--tool-progress-string (tool-calls info)
   "Return the indicator text for TOOL-CALLS, from INFO.
 
@@ -2996,36 +3043,41 @@ the seconds it has been running out of the seconds it is allowed:
 
     Running tool: 10:42:07 (Bash :command \"npm test\") 43/120s
 
-Several running calls are listed one per line under a heading, and
-the width left for each call leaves room for its time and count, so
-that neither wraps."
-  (let* ((entries
-          (cl-loop
-           for tool-call in tool-calls
-           for start = (gptel--tool-progress-start-string tool-call)
-           for count = (gptel--tool-progress-count-string tool-call info)
-           collect (list start count)))
-         (fixed (cl-loop for (start count) in entries
-                         maximize (+ (if start (1+ (length start)) 0)
-                                     (if count (1+ (length count)) 0))))
-         (width (max 30 (min (floor (* (window-width) 0.6))
-                             (- (window-width) fixed 8))))
-         (lines (cl-loop for tool-call in tool-calls
-                         for (start count) in entries
-                         collect (mapconcat
-                                  #'identity
-                                  (delq nil
-                                        (list start
-                                              (gptel--tool-progress-call-string
-                                               tool-call info width)
-                                              count))
-                                  " "))))
-    (if (cdr tool-calls)
-        (concat (propertize "Running tools:" 'face 'font-lock-string-face)
-                "\n"
-                (mapconcat (lambda (line) (concat "  " line)) lines "\n"))
-      (concat (propertize "Running tool: " 'face 'font-lock-string-face)
-              (car lines)))))
+Several running calls are listed one line each under a heading.  The
+heading is its own line and every call is formatted on its own, so a
+call that has to use a second line -- which happens in a narrow
+window, see `gptel--tool-progress-entry-lines' -- is laid out under
+itself instead of pushing into the neighbouring calls."
+  (let* ((multiple (cdr tool-calls))
+         ;; A single call is shown on the heading's own line, "Running tool:
+         ;; (...)", unless the window is too narrow for that: then the heading
+         ;; takes a line of its own like the plural form, rather than pushing
+         ;; the call past the window.
+         (inline (and (not multiple)
+                      (>= (- (window-width)
+                             (string-width "Running tool: ") 1)
+                          gptel--tool-progress-min-width)))
+         (heading (cond (multiple "Running tools:")
+                        (inline nil)
+                        (t "Running tool:")))
+         (prefix (if inline "Running tool: " gptel--tool-progress-indent))
+         (pad (make-string (string-width prefix) ?\s))
+         ;; Leave a column at the right so that the line does not reach the
+         ;; window edge, where it would be truncated or continued.
+         (width (max gptel--tool-progress-min-width
+                     (- (window-width) (string-width prefix) 1))))
+    (concat
+     (if heading
+         (concat (propertize heading 'face 'font-lock-string-face) "\n")
+       "")
+     (mapconcat
+      (lambda (tool-call)
+        (let ((lines (gptel--tool-progress-entry-lines tool-call info width)))
+          (concat prefix (car lines)
+                  (mapconcat (lambda (line) (concat "\n" pad line))
+                             (cdr lines) ""))))
+      tool-calls
+      "\n"))))
 
 (defun gptel--tool-progress-target (info)
   "Return (BUFFER . POSITION) where INFO's tool indicator should go.

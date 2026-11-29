@@ -71,6 +71,11 @@
   The count turns to the error face when a call reaches its limit, and
   reads just "43s" for a tool with no limit.
 
+  A call that does not fit its line in a narrow window is laid out over
+  two lines of its own -- the running time on a continuation line
+  aligned under the call -- instead of running past the window edge and
+  wrapping into the next call's line.
+
   A call is formatted with the same function that formats it in the
   confirmation prompt, so it looks the same before and while it runs.
   A synchronous tool that blocks Emacs is shown as it starts and stands
