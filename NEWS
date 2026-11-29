@@ -57,11 +57,11 @@
   reports the prompt to the LLM as the tool result instead, and ~ask~,
   which leaves prompts alone.
 
-- Tool calls are now shown in the block they will become -- =#+begin_tool=
-  in Org buffers, the fenced equivalent elsewhere -- from the moment they
-  are dispatched, instead of after they return.  The block's header line
-  carries the time the call has been running out of the limit it is
-  subject to, and is rewritten while it runs:
+- Tool calls are now shown in the block that will hold their result --
+  =#+begin_tool= in Org buffers, the fenced equivalent elsewhere -- from
+  the moment they are dispatched, instead of after they return.  The
+  block's header line carries the time the call has been running out of
+  the limit it is subject to, and is rewritten while it runs:
 
   #+begin_src
   #+begin_tool (Bash :command "npm test") 43/120s
@@ -70,8 +70,10 @@
 
   A call is thus visible from the start, in the place it will keep, so a
   synchronous tool is shown while it runs rather than after it has
-  finished.  The block is the only display of a running call: there is no
-  second rendering of it elsewhere in the buffer.
+  finished, and so is a call you accept from the confirmation prompt.
+  The block is the only display of a running call: there is no second
+  rendering of it elsewhere in the buffer, and nothing is left behind if
+  the request fails or is aborted.
 
   The count turns to the error face when a call reaches its limit, and
   reads just "43s" for a tool with no limit.  Hovering a header shows when
@@ -79,8 +81,10 @@
   was under, see ~gptel--tool-call-detail-string~.
 
   A call that does not finish cleanly says so in the header in place of
-  the count -- "120s, timed out", "7s, aborted", "3s, error" -- and the
-  body holds what became of it.
+  the count, and in its body, which holds what became of it instead of a
+  result: "120s, timed out" when it ran into its own limit, "7s, aborted"
+  when the request ended before the call returned -- you aborted it, it
+  timed out, or it failed -- and "3s, error" when the tool signalled.
 
   The block is folded once the call is over, and not before.  Folding
   hides the block rather than toggling it, so a block you have folded (or
@@ -104,9 +108,9 @@
   Seconds rather than minutes, so that the number can be compared with
   the limit at a glance and stays one word wide at any length.
 
-  A call that finished within one refresh interval gets no duration:
-  its header was never drawn running, and the count would read "0s",
-  which says less than nothing.
+  A call that finished before its header was ever redrawn gets no
+  duration: its block never showed it running, and at the default
+  interval the count would read "0s", which says less than nothing.
 
   These header lines are stripped before the buffer is sent to the LLM,
   see ~gptel-org--strip-block-headers~, so the duration is for the

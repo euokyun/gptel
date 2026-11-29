@@ -106,6 +106,7 @@ gptel uses Curl if available, but falls back to the built-in url-retrieve to wor
     - [[#tool-use][Tool use]]
       - [[#defining-gptel-tools][Defining gptel tools]]
       - [[#selecting-tools][Selecting tools]]
+      - [[#what-a-tool-call-looks-like-in-the-buffer][What a tool call looks like in the buffer]]
       - [[#llm-tool-collections][LLM tool collections]]
       - [[#model-context-protocol-mcp-integration][Model Context Protocol (MCP) integration]]
     - [[#rewrite-refactor-or-fill-in-a-region][Rewrite, refactor or fill in a region]]
@@ -1491,6 +1492,36 @@ Alternatively, you can add/remove tools via
 
 #+html: </details>
 #+html: <details><summary>
+**** What a tool call looks like in the buffer
+#+html: </summary>
+
+A tool call is written into the buffer as the block that will hold its result -- =#+begin_tool= in Org buffers, or a fenced =``` tool= block with a bare =```= to close it -- at the moment it is dispatched, not when it returns:
+
+#+begin_src org
+#+begin_tool (Bash :command "npm test") 43/120s
+#+end_tool
+#+end_src
+
+The call is thus visible from the start, in the place it will keep, so a synchronous tool is shown while it runs instead of after it has finished.  The header line is rewritten as the call runs: the trailing =43/120s= is the time it has been running out of the limit it is under, and reads =43s= for a tool with no limit.  It stops counting when the call ends, and the block is then filled in with the result:
+
+#+begin_src org
+#+begin_tool (Bash :command "npm test") 51s
+(:name "Bash" :args (:command "npm test"))
+
+Tests passed: 42
+#+end_tool
+#+end_src
+
+A call that does not finish cleanly says so in the same place, in the header (=120s, timed out=, =7s, aborted=, =3s, error=) and in the body, which holds what became of it instead of a result.  This is the whole of the display: there is no other rendering of a running call in the buffer.
+
+A finished block is folded, and a running one is not.  Folding hides the block rather than toggling it, so a block you folded (or one folded by =org-fold-hide-block-all= in =gptel-mode-hook=) stays folded when its result arrives; =TAB= on the block opens it again.
+
+The options that describe this are =gptel-tool-result-duration=, which turns the duration in a finished block's header on or off, and =gptel-tool-block-refresh-interval= (one second by default), which is how often a running call's header is updated; set the latter to =nil= to stop the clock and leave the header as it was when the call started.  Hovering a header shows the same information as a tooltip: when the call started, how long it has been running or took, and the limit it is under.
+
+These header lines are stripped before the buffer is sent to the LLM, so none of this reaches the model: it is for the reader of the transcript.
+
+#+html: </details>
+#+html: <details><summary>
 **** LLM tool collections
 #+html: </summary>
 
@@ -1798,77 +1829,95 @@ Other Emacs clients for LLMs prescribe the format of the interaction (a comint s
   all)
 #+end_src
 
-|-------------------------+--------------------------------------------------------------------|
-| *Connection options*    |                                                                    |
-|-------------------------+--------------------------------------------------------------------|
-| =gptel-use-curl=        | Use Curl? (default), fallback to Emacs' built-in =url=.            |
-|                         | You can also specify the Curl path here.                           |
-| =gptel-proxy=           | Proxy server for requests, passed to curl via =--proxy=.           |
-| =gptel-curl-extra-args= | Extra arguments passed to Curl.                                    |
-| =gptel-api-key=         | Variable/function that returns the API key for the active backend. |
-|-------------------------+--------------------------------------------------------------------|
+|----------------------------------+--------------------------------------------------------------------|
+| *Connection options*             |                                                                    |
+|----------------------------------+--------------------------------------------------------------------|
+| =gptel-use-curl=                 | Use Curl? (default), fallback to Emacs' built-in =url=.            |
+|                                  | You can also specify the Curl path here.                           |
+| =gptel-proxy=                    | Proxy server for requests, passed to curl via =--proxy=.           |
+| =gptel-curl-extra-args=          | Extra arguments passed to Curl.                                    |
+| =gptel-api-key=                  | Variable/function that returns the API key for the active backend. |
+| =gptel-curl-file-size-threshold= | Large requests written to a file for Curl instead                  |
+|----------------------------------+--------------------------------------------------------------------|
 
-|-----------------------+---------------------------------------------------------|
-| *LLM request options* | /(Note: not supported uniformly across LLMs)/           |
-|-----------------------+---------------------------------------------------------|
-| =gptel-backend=       | Default LLM Backend.                                    |
-| =gptel-model=         | Default model to use, depends on the backend.           |
-| =gptel-stream=        | Enable streaming responses, if the backend supports it. |
-| =gptel-system-prompt= | Default system prompt used by gptel, can be a function. |
-| =gptel-directives=    | Alist of system prompts, can switch on the fly.         |
-| =gptel-max-tokens=    | Maximum token count (in query + response).              |
-| =gptel-temperature=   | Randomness in response text, 0 to 2.                    |
-| =gptel-cache=         | Cache prompts, system message or tools (Anthropic only) |
-| =gptel-use-context=   | How/whether to include additional context               |
-| =gptel-context=       | List of context sources (files/buffers) for queries     |
-| =gptel-use-tools=     | Disable, allow or force LLM tool-use                    |
-| =gptel-tools=         | List of tools to include with requests                  |
-|-----------------------+---------------------------------------------------------|
+|-----------------------------------+---------------------------------------------------------|
+| *LLM request options*             | /(Note: not supported uniformly across LLMs)/           |
+|-----------------------------------+---------------------------------------------------------|
+| =gptel-backend=                   | Default LLM Backend.                                    |
+| =gptel-model=                     | Default model to use, depends on the backend.           |
+| =gptel-stream=                    | Enable streaming responses, if the backend supports it. |
+| =gptel-system-prompt=             | Default system prompt used by gptel, can be a function. |
+| =gptel-directives=                | Alist of system prompts, can switch on the fly.         |
+| =gptel-max-tokens=                | Maximum token count (in query + response).              |
+| =gptel-temperature=               | Randomness in response text, 0 to 2.                    |
+| =gptel-cache=                     | Cache prompts, system message or tools (Anthropic only) |
+| =gptel-use-context=               | How/whether to include additional context               |
+| =gptel-context=                   | List of context sources (files/buffers) for queries     |
+| =gptel-use-tools=                 | Disable, allow or force LLM tool-use                    |
+| =gptel-tools=                     | List of tools to include with requests                  |
+| =gptel-request-timeout=           | Seconds to wait for a response, nil to wait forever     |
+| =gptel-crowdsourced-prompts-file= | File where crowdsourced system prompts are stored       |
+|-----------------------------------+---------------------------------------------------------|
 
-|--------------------------------+----------------------------------------------------------------|
-| *Chat UI options*              |                                                                |
-|--------------------------------+----------------------------------------------------------------|
-| =gptel-default-mode=           | Major mode for dedicated chat buffers.                         |
-| =gptel-highlight-methods=      | Response highlighting used by =gptel-highlight-mode=           |
-| =gptel-prompt-prefix-alist=    | Text inserted before queries.                                  |
-| =gptel-response-prefix-alist=  | Text inserted before responses.                                |
-| =gptel-track-response=         | Distinguish between user messages and LLM responses?           |
-| =gptel-track-media=            | Send text, images or other media from links?                   |
-| =gptel-markdown-validate-link= | Function to validate links to include with queries             |
-| =gptel-confirm-tool-calls=     | Confirm all tool calls?                                        |
-| =gptel-include-tool-results=   | Include tool results in the LLM response?                      |
-| =gptel-tool-block-refresh-interval= | Seconds between updates of a running call's elapsed time   |
-| =gptel-tool-result-duration=   | Show how long each tool call took in its result block          |
-| =gptel-tool-timeout=            | Seconds to allow a single tool call to run                    |
-| =gptel-tool-max-result-chars=   | Longest tool result to send to the LLM                        |
-| =gptel-tool-universal-args=     | Tool arguments (timeout, max_output_chars) added to every tool |
-| =gptel-use-header-line=        | Display status messages in header-line (default) or minibuffer |
-| =gptel-display-buffer-action=  | Placement of the gptel chat buffer.                            |
-|--------------------------------+----------------------------------------------------------------|
+|-------------------------------------+-----------------------------------------------------------------------|
+| *Chat UI options*                   |                                                                       |
+|-------------------------------------+-----------------------------------------------------------------------|
+| =gptel-default-mode=                | Major mode for dedicated chat buffers.                                |
+| =gptel-highlight-methods=           | Response highlighting used by =gptel-highlight-mode=                  |
+| =gptel-prompt-prefix-alist=         | Text inserted before queries.                                         |
+| =gptel-response-prefix-alist=       | Text inserted before responses.                                       |
+| =gptel-track-response=              | Distinguish between user messages and LLM responses?                  |
+| =gptel-track-media=                 | Send text, images or other media from links?                          |
+| =gptel-markdown-validate-link=      | Function to validate links to include with queries                    |
+| =gptel-confirm-tool-calls=          | Confirm all tool calls?                                               |
+| =gptel-include-tool-results=        | Include tool results in the LLM response?                             |
+| =gptel-tool-block-refresh-interval= | Seconds between updates of a running call's elapsed time              |
+| =gptel-tool-result-duration=        | Show how long each tool call took in its result block                 |
+| =gptel-tool-timeout=                | Seconds to allow a single tool call to run                            |
+| =gptel-tool-max-result-chars=       | Longest tool result to send to the LLM                                |
+| =gptel-tool-universal-args=         | Tool arguments (timeout, max_output_chars) added to every tool        |
+| =gptel-use-header-line=             | Display status messages in header-line (default) or minibuffer        |
+| =gptel-display-buffer-action=       | Placement of the gptel chat buffer.                                   |
+| =gptel-autosave=                    | Save the chat buffer after each response: nil, file or temp-file      |
+| =gptel-response-separator=          | String inserted before responses                                      |
+| =gptel-close-unterminated-blocks=   | Close Org blocks the response left open, so the file reads back       |
+| =gptel-tool-call-prompt-policy=     | What a prompt raised inside a tool call does: approve, inhibit or ask |
+|-------------------------------------+-----------------------------------------------------------------------|
 
-|-------------------------------+-------------------------------------------------------|
-| *Org mode UI options*         |                                                       |
-|-------------------------------+-------------------------------------------------------|
-| =gptel-org-branching-context= | Make each outline path a separate conversation branch |
-| =gptel-org-ignore-elements=   | Ignore parts of the buffer when sending a query       |
-| =gptel-org-validate-link=     | Function to validate links to include with queries    |
-|-------------------------------+-------------------------------------------------------|
+|-----------------------------------+---------------------------------------------------------|
+| *Org mode UI options*             |                                                         |
+|-----------------------------------+---------------------------------------------------------|
+| =gptel-org-branching-context=     | Make each outline path a separate conversation branch   |
+| =gptel-org-ignore-elements=       | Ignore parts of the buffer when sending a query         |
+| =gptel-org-validate-link=         | Function to validate links to include with queries      |
+| =gptel-org-auto-enable=           | Turn on gptel-mode in a session file when it is visited |
+| =gptel-org-convert-response=      | Convert Markdown responses to Org markup                |
+| =gptel-org-convert-tables=        | Convert Markdown tables in responses to Org tables      |
+| =gptel-org-response-headings=     | How to convert Markdown headings in responses to Org    |
+| =gptel-org-restore-coding-system= | Coding system to re-read a session file with, or nil    |
+| =gptel-org-so-long-action=        | The so-long action for session buffers, or nil          |
+|-----------------------------------+---------------------------------------------------------|
 
-|------------------------------------+-------------------------------------------------------------|
-| *Hooks for customization*          |                                                             |
-|------------------------------------+-------------------------------------------------------------|
-| =gptel-save-state-hook=            | Runs before saving the chat state to a file on disk         |
-| =gptel-prompt-transform-functions= | Runs in a temp buffer to transform text before sending      |
-| =gptel-post-request-hook=          | Runs immediately after dispatching a =gptel-request=.       |
-| =gptel-pre-response-hook=          | Runs before inserting the LLM response into the buffer      |
-| =gptel-post-response-functions=    | Runs after inserting the full LLM response into the buffer  |
-| =gptel-post-stream-hook=           | Runs after each streaming insertion                         |
-| =gptel-pre-tool-call-functions=    | Runs before each tool call, can block or modify it          |
-| =gptel-post-tool-call-functions=   | Runs after each tool call, can block or modify results      |
-| =gptel-context-wrap-function=      | To include additional context formatted your way            |
-| =gptel-rewrite-default-action=     | Automatically diff, ediff, merge or replace refactored text |
-| =gptel-post-rewrite-functions=     | Runs after a =gptel-rewrite= request succeeds               |
-|------------------------------------+-------------------------------------------------------------|
+|-------------------------------------+-------------------------------------------------------------|
+| *Hooks for customization*           |                                                             |
+|-------------------------------------+-------------------------------------------------------------|
+| =gptel-save-state-hook=             | Runs before saving the chat state to a file on disk         |
+| =gptel-prompt-transform-functions=  | Runs in a temp buffer to transform text before sending      |
+| =gptel-post-request-hook=           | Runs immediately after dispatching a =gptel-request=.       |
+| =gptel-pre-response-hook=           | Runs before inserting the LLM response into the buffer      |
+| =gptel-post-response-functions=     | Runs after inserting the full LLM response into the buffer  |
+| =gptel-post-stream-hook=            | Runs after each streaming insertion                         |
+| =gptel-pre-tool-call-functions=     | Runs before each tool call, can block or modify it          |
+| =gptel-post-tool-call-functions=    | Runs after each tool call, can block or modify results      |
+| =gptel-context-wrap-function=       | To include additional context formatted your way            |
+| =gptel-rewrite-default-action=      | Automatically diff, ediff, merge or replace refactored text |
+| =gptel-post-rewrite-functions=      | Runs after a =gptel-rewrite= request succeeds               |
+| =gptel-mode-hook=                   | Runs after entering or leaving gptel-mode                   |
+| =gptel-highlight-mode-hook=         | Runs after entering or leaving gptel-highlight-mode         |
+| =gptel-prompt-filter-hook=          | Handlers that transform a query before it is sent           |
+| =gptel-org-save-state-functions=    | Runs to save additional gptel state in Org buffers          |
+| =gptel-org-restore-state-functions= | Runs to restore additional gptel state in Org buffers       |
+|-------------------------------------+-------------------------------------------------------------|
 
 #+html: </details>
 
