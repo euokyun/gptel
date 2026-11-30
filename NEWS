@@ -54,23 +54,26 @@
   a long deliberation to one line.  Set it to nil to leave reasoning
   blocks open.
 
-- New option ~gptel-org-fold-blocks-on-enable~, nil by default: whether
-  to fold the blocks of a session buffer when ~gptel-mode~ is enabled --
-  one fold for each outermost block, so that a resumed conversation
-  opens at its conversation and not at its tool output.
+- Folded blocks in a gptel buffer are folded one fold each: gptel
+  arranges for ~org-fold-hide-block-all~ to fold only the outermost
+  blocks in a buffer it writes in.  A gptel response nests its blocks --
+  a tool call block is written inside the reasoning block it was made
+  in -- and Org folds a block by hiding its body, one fold to a region,
+  so folding a block that is already folded over replaces the fold
+  there.  Folding every block of a nested response therefore leaves a
+  chain of folds whose boundaries are the inner blocks' rather than the
+  block's: what the reader sees stops matching what the block is, and
+  toggling one piece of the chain shows and hides text that is not its
+  own.  Folding the outermost blocks only shows the reader the same
+  thing, with the folds being the blocks' own.
 
-- New command ~gptel-org-fold-blocks~, for buffers whose
-  ~gptel-mode-hook~ folds the conversation with
-  ~org-fold-hide-block-all~.  A gptel response nests blocks -- a tool
-  call block is written inside a reasoning block -- and folding a block
-  that is inside a folded block splits the enclosing fold into pieces,
-  so that Org then holds a chain of folds whose boundaries are the
-  inner blocks' rather than the block's.  What the reader sees stops
-  matching what the block is, and toggling one piece shows and hides
-  text that is not its own.  ~gptel-org-fold-blocks~ folds the
-  outermost blocks only, one fold each, and the inner ones are hidden
-  by the fold around them.  gptel itself no longer folds a block that
-  an enclosing fold already hides, for the same reason.
+  This covers every way of asking Org to fold blocks in a gptel buffer:
+  ~org-hide-block-startup~ and =#+STARTUP: hideblocks= -- including the
+  folds Org made before ~gptel-mode~ was on, which gptel redoes when it
+  is enabled -- a call from a hook, and ~M-x org-fold-hide-block-all~
+  itself.  No gptel-specific option is needed for any of them, and
+  ~M-x gptel-org-fold-blocks~ folds a buffer this way on request,
+  repairing one that Org folded block by block.
 
 - New option ~gptel-tool-call-prompt-policy~, controlling the prompts
   a tool function may raise while it runs -- the confirmation a tool
@@ -131,9 +134,8 @@
   call takes one line and its body is one `TAB' away, and it is folded
   again once the call is over, so a long conversation does not fill the
   buffer with tool output.  Folding hides the block rather than toggling
-  it, so a block you have folded (or one folded by
-  ~org-fold-hide-block-all~ in ~gptel-mode-hook~) stays folded when its
-  result arrives.
+  it, so a block you have folded -- or one folded by Org when the buffer
+  was opened -- stays folded when its result arrives.
 
 - New option ~gptel-tool-block-fold~, non-nil by default: whether a tool
   call block starts out folded, so that a running call takes one line.

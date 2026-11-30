@@ -1645,18 +1645,26 @@ after the last chunk: a block the stream did not close is closed by
 (defun gptel-org-fold-blocks ()
   "Fold every block in the buffer that has no block around it.
 
-This is what `org-fold-hide-block-all' is for, done in a way that a
-gptel buffer can take.  Org folds a block by hiding its body, and
-folding a block that is inside a folded block splits the enclosing
-fold into pieces -- pieces whose boundaries are the inner blocks', so
-that what the reader sees is no longer what any block is, and toggling
-one of them shows and hides text that is not its own.
+Org folds a block by hiding its body, and one region holds one fold: a
+fold made over text that is already folded replaces the fold there.  A
+block that is inside another block therefore cannot be folded inside
+it, and folding both -- the way `org-fold-hide-block-all' does -- leaves
+the buffer with a chain of folds whose boundaries are the inner blocks'
+rather than the outer block's.  What the reader sees then no longer
+matches what the block is, and toggling one piece of the chain shows and
+hides text that is not its own.
 
-A gptel response has nested blocks: a tool call is made inside a
+A gptel response nests its blocks: a tool call is made inside a
 reasoning block, and its block is written there.  Folding the outer
 block hides the inner ones anyway, so folding them on their own only
 costs the buffer its structure.  This folds the outermost blocks, one
-fold each, and leaves the inner ones to the fold around them."
+fold each, and leaves the inner ones to the fold around them.  What the
+reader sees is the same as with a fold of every block; only the folds
+are the blocks' own.
+
+Run this on a buffer that `org-fold-hide-block-all' has already
+chained and it repairs it, since the folds are made again from the
+outside in."
   (interactive)
   (require 'gptel)
   (org-fold-core-region (point-min) (point-max) nil 'block)
@@ -1664,6 +1672,58 @@ fold each, and leaves the inner ones to the fold around them."
    (lambda ()
      (unless (gptel--enclosing-block (org-element-at-point))
        (org-fold-hide-block-toggle t)))))
+
+(defun gptel-org--nested-blocks-buffer-p ()
+  "Return non-nil if the current buffer is an Org buffer gptel writes in.
+
+Such a buffer nests blocks, which is what makes the difference between
+folding all of them and folding the outermost ones.  A buffer is one if
+`gptel-mode' is on, or if it holds gptel session state -- the second is
+what makes this answerable while the file is being set up, before
+`gptel-mode' is turned on."
+  (and (derived-mode-p 'org-mode)
+       (or (bound-and-true-p gptel-mode)
+           (and (fboundp 'gptel--session-file-p)
+                (gptel--session-file-p)))))
+
+(defun gptel-org--hide-block-all (orig &rest args)
+  "Fold a gptel buffer's blocks one fold each, and other buffers' as ORIG.
+
+Advice for `org-fold-hide-block-all'.  Org's folder folds every block on
+its own, which is right for a buffer of blocks that stand alone and
+wrong for a gptel buffer, whose blocks nest: see
+`gptel-org-fold-blocks'.  What the reader sees is the same either way,
+so a buffer that gptel writes in loses nothing by folding this way, and
+the folds it keeps are the blocks' own.
+
+This is what makes every way of asking Org to fold blocks safe in a
+gptel buffer -- `org-hide-block-startup', =#+STARTUP: hideblocks=, a
+call from a hook, or `M-x org-fold-hide-block-all' itself -- without
+gptel having to offer a knob of its own for each of them."
+  (if (gptel-org--nested-blocks-buffer-p)
+      (gptel-org-fold-blocks)
+    (apply orig args)))
+
+(advice-add 'org-fold-hide-block-all :around #'gptel-org--hide-block-all)
+
+(defun gptel-org--refold-if-startup-fold ()
+  "Fold the blocks again if this buffer asked Org to fold them at startup.
+
+Org folded them when the major mode was set up, and it folded them one
+by one, nested blocks included, which cuts the enclosing folds up.  This
+runs from `gptel-mode' with the same folding done properly, so that a
+buffer that asks for its blocks folded -- with `org-hide-block-startup'
+or =#+STARTUP: hideblocks= -- gets them folded, and gets them whole.
+
+Nothing is done when the buffer did not ask for it, or when Org did not
+fold anything: the reader's own folds are not gptel's to make."
+  (when (and (derived-mode-p 'org-mode)
+             (bound-and-true-p org-cycle-hide-block-startup)
+             ;; `org-startup-folded' at `showeverything' is the one value
+             ;; Org does not fold blocks for, see
+             ;; `org-cycle-set-startup-visibility'.
+             (not (eq (bound-and-true-p org-startup-folded) 'showeverything)))
+    (gptel-org-fold-blocks)))
 
 (provide 'gptel-org)
 ;;; gptel-org.el ends here

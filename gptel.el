@@ -214,6 +214,7 @@
 (declare-function org-element-end "org-element")
 (declare-function gptel-org-set-topic "gptel-org")
 (declare-function gptel-org-fold-blocks "gptel-org")
+(declare-function gptel-org--refold-if-startup-fold "gptel-org")
 (declare-function gptel-org--save-state "gptel-org")
 (declare-function gptel-org--restore-state "gptel-org")
 (declare-function gptel-org--annotate-links "gptel-org")
@@ -357,28 +358,7 @@ written as a block inside the reasoning block.  Org cannot fold the
 inner block without splitting the fold of the outer one, so folding is
 worth turning off in a buffer where the structure of the blocks matters
 more than their length.  See also `gptel-tool-block-fold' for tool call
-blocks, and `gptel-org-fold-blocks-on-enable'."
-  :type 'boolean
-  :group 'gptel)
-
-(defcustom gptel-org-fold-blocks-on-enable nil
-  "Whether to fold the conversation's blocks when `gptel-mode' is enabled.
-
-This is the folding a reader usually wants in a session buffer: the
-blocks a resumed conversation arrived with are folded, one fold for
-each outermost block, so that the file opens at its conversation and
-not at its tool output.
-
-It is here as an option because the obvious way to get it --
-=org-fold-hide-block-all= in `gptel-mode-hook= -- damages a gptel
-buffer: it folds every block on its own, including blocks that are
-nested in other blocks, and Org folds a block by hiding its body, so
-folding a block inside a folded block splits the enclosing fold into
-pieces.  What the reader then sees is no longer what the block is, and
-toggling one piece shows and hides text that is not its own.  gptel
-folds the outermost blocks only, see `gptel-org-fold-blocks'.
-
-The value is a boolean; the default leaves the buffer as it was."
+blocks."
   :type 'boolean
   :group 'gptel)
 
@@ -1386,14 +1366,15 @@ TOKENS-FULL is the cumulative token usage for the request (so far)."
                   0 (list 'face nil 'keymap gptel--markdown-block-map))))
           (jit-lock-register 'gptel-markdown--annotate-links)))
         (gptel--restore-state)
-        ;; Folding here is a package option, not a hook the user has to
-        ;; write: the obvious hook -- `org-fold-hide-block-all' in
-        ;; `gptel-mode-hook' -- splits the folds of blocks that are nested
-        ;; in other blocks, see `gptel-org-fold-blocks-on-enable'.
-        (when (and gptel-org-fold-blocks-on-enable
-                   (derived-mode-p 'org-mode)
+        ;; Org folded the buffer's blocks when the major mode was set up, if
+        ;; the buffer asked for it, and it folded them one by one -- nested
+        ;; blocks too, which cuts the enclosing fold into pieces, see
+        ;; `gptel-org-fold-blocks'.  Fold them again, the way a buffer of
+        ;; nested blocks has to be folded, so that the visibility the file
+        ;; asked for is the visibility it gets.
+        (when (and (derived-mode-p 'org-mode)
                    (require 'gptel-org nil t))
-          (gptel-org-fold-blocks))
+          (gptel-org--refold-if-startup-fold))
         (if gptel-use-header-line
             (progn (setq gptel--old-header-line header-line-format)
                    (gptel-use-header-line))
@@ -3091,10 +3072,10 @@ as a normal result at a glance."
 ;; happens to a block once the result is in, and a block that is still being
 ;; written would otherwise fold under the reader as the body arrives.  What
 ;; folds it is `gptel--fold-block-at', which hides the block rather than
-;; toggling it, so that a block the user (or `org-fold-hide-block-all' in
-;; `gptel-mode-hook') folded while the call ran does not open when the result
-;; arrives, and which drops the fold that is there first, because a fold made
-;; while the body was still empty does not cover the body.
+;; toggling it, so that a block the user (or Org, folding the buffer's blocks
+;; as the file asks it to) folded while the call ran does not open when the
+;; result arrives, and which drops the fold that is there first, because a
+;; fold made while the body was still empty does not cover the body.
 
 (defun gptel--tool-call-running-p (tool-call)
   "Return non-nil if TOOL-CALL has been dispatched and has not returned."
@@ -3574,9 +3555,9 @@ folding a block inside a folded block splits the enclosing fold, and
 Org then holds a chain of folds whose boundaries are the inner blocks'
 -- so that what the reader sees no longer matches what the block is,
 and toggling one of them shows and hides text that is not its own.
-This is what `org-fold-hide-block-all', often in `gptel-mode-hook',
-leaves behind in a buffer of nested blocks.  The enclosing fold is
-applied again instead, which merges the chain into one fold."
+gptel keeps `org-fold-hide-block-all' from doing that in its own
+buffers, see `gptel-org--hide-block-all', and folds the enclosing block
+again here instead, which merges a chain into one fold."
   (ignore-errors
     (save-excursion
       (goto-char pos)

@@ -429,14 +429,15 @@ makes it."
      (should (gptel-cbt-has "#+end_reasoning")))))
 
 (ert-deftest gptel-close-blocks-test-fold-on-enable ()
-  "Folding on enable folds the outermost blocks only, one fold each.
+  "A buffer that asks Org to fold its blocks gets them folded whole.
 
-Folding every block separately -- what `org-fold-hide-block-all' does --
-splits the fold of a block that contains another, so the buffer ends up
-with folds whose boundaries are the inner blocks' instead.  The blocks a
-gptel response nests -- a tool call inside a reasoning block -- are
-folded by the fold around them, and opening the outer block shows them
-whole."
+The buffer in the test nests its blocks -- a tool call inside a reasoning
+block -- and asks for them to be folded with `org-hide-block-startup',
+the variable Org folds blocks for, or with =#+STARTUP: hideblocks=,
+which sets it.  Org folded them one by one when the major mode was set
+up, which leaves a chain rather than folds of the blocks themselves;
+enabling `gptel-mode' folds them again, the way a buffer of nested blocks
+has to be folded.  A buffer that did not ask for it is left alone."
   (gptel-cbt-with-buffer
    (let ((info (gptel-cbt-info buf :include-reasoning t))
          (gptel-tool-block-fold nil))
@@ -452,10 +453,53 @@ whole."
      (should (= 4 (gptel-cbt-count "^#\\+\\(begin\\|end\\)_"))))
    ;; Four block lines: reasoning begin/end and tool begin/end, the tool
    ;; block inside the reasoning block.  One outermost block.
-   (let ((gptel-org-fold-blocks-on-enable t))
+   (let ((org-cycle-hide-block-startup t))
      (gptel-mode -1)
      (gptel-mode 1)
-     (should (= 1 (length (gptel-cbt-folds)))))))
+     (should (= 1 (length (gptel-cbt-folds))))
+     ;; And a buffer that did not ask for folding keeps the folds it has:
+     ;; the reader's own are not gptel's to make or unmake.
+     (let ((org-cycle-hide-block-startup nil)
+           (before (gptel-cbt-folds)))
+       (gptel-mode -1)
+       (gptel-mode 1)
+       (should (equal before (gptel-cbt-folds)))))))
+
+(ert-deftest gptel-close-blocks-test-hide-block-all-in-gptel-buffer ()
+  "`org-fold-hide-block-all' folds a gptel buffer's outermost blocks only.
+
+Every way of asking Org to fold the blocks in a buffer goes through this
+function -- the `org-hide-block-startup' path, =#+STARTUP: hideblocks=,
+a call from a hook, `M-x org-fold-hide-block-all'.  In a gptel buffer it
+folds the outermost blocks, since folding the inner ones as well cuts
+the enclosing folds up; anywhere else it does what Org always did.  What
+the reader sees is the same either way."
+  (gptel-cbt-with-buffer
+   (let ((info (gptel-cbt-info buf :include-reasoning t))
+         (gptel-tool-block-fold nil))
+     (gptel-cbt-reason "weighing it\n" info)
+     (let ((call (list :id "h1" :name "Bash" :args '(:command "ls")
+                       :started (float-time))))
+       (gptel--insert-tool-block call info)
+       (gptel--tool-block-fill
+        call (gptel--tool-block-body-string "Bash" '(:command "ls") "h1"
+                                            "out\n")
+        info))
+     (gptel-cbt-reason-end info))
+   ;; Two blocks, one inside the other: one fold, and it is the reasoning
+   ;; block's, which is what the reader has to see.
+   (org-fold-hide-block-all)
+   (should (= 1 (length (gptel-cbt-folds))))
+   (should-not (gptel-cbt-stray-folds))
+   ;; A buffer that is not gptel's is folded block by block, as before.
+   (with-temp-buffer
+     (org-mode)
+     (insert "#+begin_reasoning\nthinking\n"
+             "#+begin_tool (Bash :command \"x\")\n(:name \"Bash\")\n\nout\n#+end_tool\n"
+             "more\n#+end_reasoning\n")
+     (org-fold-hide-block-all)
+     ;; Org's own folding: a chain, one piece per block boundary.
+     (should (> (length (gptel-cbt-folds)) 2)))))
 
 (ert-deftest gptel-close-blocks-test-fold-keeps-nested-blocks ()
   "A folded reasoning block holds its tool blocks in one fold.
