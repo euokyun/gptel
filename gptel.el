@@ -649,18 +649,22 @@ binding still toggles."
     (forward-line 0)
     (let (start end (parity 0))
       (cond            ;Find start and end of block, with possible nested blocks
-       ((looking-at-p "^``` *\n")       ;end of block, find corresponding start
+       ;; A block is closed by as many backticks as opened it, and a tool
+       ;; call's result can hold a fence of its own.  The run of backticks
+       ;; the line starts with is what is matched against, so that a fence
+       ;; does not close a block whose run it cannot close.
+       ((looking-at "^\\(`\\{3,\\}\\)[ \t]*$") ;end of block, find corresponding start
         (setq parity -1 end (line-end-position))
         (while (and (not (= parity 0)) (not (bobp)) (forward-line -1))
-          (cond ((looking-at-p "^``` *\n") (cl-decf parity))
-                ((looking-at-p "^``` ?[a-z]") (cl-incf parity))))
+          (cond ((looking-at-p (concat "^" (match-string 1) " *$")) (cl-decf parity))
+                ((looking-at-p (concat "^" (match-string 1) " ?[a-z]")) (cl-incf parity))))
         (when (= parity 0) (setq start (point))))
 
-       ((looking-at-p "^``` ?[a-z]") ;beginning of block, find corresponding end
+       ((looking-at "^\\(`\\{3,\\}\\) ?[a-z]") ;beginning of block, find corresponding end
         (setq parity 1 start (point))
         (while (and (not (= parity 0)) (not (eobp)) (forward-line 1))
-          (cond ((looking-at-p "^``` *\n") (cl-decf parity))
-                ((looking-at-p "^``` ?[a-z]") (cl-incf parity))))
+          (cond ((looking-at-p (concat "^" (match-string 1) " *$")) (cl-decf parity))
+                ((looking-at-p (concat "^" (match-string 1) " ?[a-z]")) (cl-incf parity))))
         (when (= parity 0) (setq end (line-end-position)))))
       (when (and start end)
         (goto-char start)
