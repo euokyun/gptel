@@ -75,6 +75,20 @@
   rendering of it elsewhere in the buffer, and nothing is left behind if
   the request fails or is aborted.
 
+  The body of a running block is the call itself -- the same form the
+  result block carries, `(:name "Bash" :args (:command "..."))' -- so
+  opening the block shows the whole request, including the arguments the
+  header line had to cut short:
+
+  #+begin_src
+  #+begin_tool (Bash :command "go test ./... -run TestSomethingVeryLong -c ...) 43/120s
+  (:name "Bash" :args (:command "go test ./... -run TestSomethingVeryLong -count=1 -v 2>&1 | grep -E 'PASS|FAIL' | head -50"))
+  #+end_tool
+  #+end_src
+
+  The result is appended to it when the call returns, so the block reads
+  as the request followed by its answer.
+
   The count turns to the error face when a call reaches its limit, and
   reads just "43s" for a tool with no limit.  Hovering a header shows when
   the call started, how long it ran or has been running, and the limit it
@@ -87,11 +101,17 @@
   it failed -- "7s, request timed out" when the request ran into
   ~gptel-request-timeout~, and "3s, error" when the tool signalled.
 
-  The block is folded once the call is over, and not before.  Folding
-  hides the block rather than toggling it, so a block you have folded (or
-  one folded by ~org-fold-hide-block-all~ in ~gptel-mode-hook~) stays
-  folded when its result arrives.
+  A block starts out folded, see ~gptel-tool-block-fold~, so a running
+  call takes one line and its body is one `TAB' away, and it is folded
+  again once the call is over, so a long conversation does not fill the
+  buffer with tool output.  Folding hides the block rather than toggling
+  it, so a block you have folded (or one folded by
+  ~org-fold-hide-block-all~ in ~gptel-mode-hook~) stays folded when its
+  result arrives.
 
+- New option ~gptel-tool-block-fold~, non-nil by default: whether a tool
+  call block starts out folded, so that a running call takes one line.
+  Set it to nil to have blocks written out in full as they are created.
 - New option ~gptel-tool-block-refresh-interval~, one second by
   default, updating the elapsed time in the header of a running call
   while an asynchronous tool runs.  Times are shown in whole seconds, so

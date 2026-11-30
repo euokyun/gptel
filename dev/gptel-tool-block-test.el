@@ -345,10 +345,11 @@ its body alone."
       (funcall (plist-get info :callback) "the rest of the response\n" info)
       (should (string-match-p "#\\+end_tool\nthe rest of the response"
                               (gptel-tool-block-test-text buf)))
-      ;; and the block is still the empty one it was inserted as.
+      ;; and the block is still the one it was inserted as: the body is the
+      ;; call, so the reader can see what was sent, and no result yet.
       (should (equal (gptel-tool-block-test-block buf)
                      (concat (gptel-tool-block-test-header buf)
-                             "\n\n#+end_tool")))
+                             "\n(:name \"Slow\" :args (:path \"p\"))\n\n#+end_tool")))
       (funcall deliver "slow-out")
       (should (string-match-p
                "slow-out\n#\\+end_tool\nthe rest of the response"
@@ -845,13 +846,15 @@ markdown-out\n```\\'"
 ;;;; Folding
 
 (ert-deftest gptel-tool-block-test-folding ()
-  "A finished block is folded and a running one is not, and the user wins.
+  "A block starts folded, and a finished one stays folded, and the user wins.
 
-Folding is what happens to a block once the result is in: a block that
-is still being written would otherwise fold under the reader as its
-body arrives.  What folds it hides the block rather than toggling it,
-so a block the user (or `org-fold-hide-block-all' in `gptel-mode-hook')
-folded while the call ran does not open when the result arrives."
+Folding is what happens to a block when it is created, so a running
+call takes one line, and again when its result arrives, so the result
+does not unfold under the reader.  What folds it hides the body rather
+than toggling it, so a block the user (or `org-fold-hide-block-all' in
+`gptel-mode-hook') folded while the call ran does not open when the
+result arrives, and a block the user opened while the call ran is
+folded once, when the call is over."
   (skip-unless (fboundp 'org-fold-folded-p))
   (gptel-tool-block-test-with-buffer nil
     (let* ((deliver nil)
@@ -862,7 +865,10 @@ folded while the call ran does not open when the result arrives."
                  buf (list tool)
                  (list (list :id "f1" :name "Slow" :args '(:path "p"))))))
       (sleep-for 1.1)
-      (should-not (gptel-tool-block-test-folded-lines buf))
+      ;; folded from the start: the header line is the block, until opened
+      (should (gptel-tool-block-test-folded-lines buf))
+      (should (gptel-tool-block-test-folded-p
+               buf (gptel-tool-block-test-line-of buf "#+end_tool")))
       (funcall deliver "folded-out")
       (should (gptel-tool-block-test-folded-lines buf))
       (should (gptel-tool-block-test-folded-p
@@ -890,6 +896,48 @@ folded while the call ran does not open when the result arrives."
                buf (gptel-tool-block-test-line-of buf "kept-out")))
       (should (gptel-tool-block-test-balanced-p buf))
       (should (eq 'DONE (gptel-fsm-state fsm))))))
+
+(ert-deftest gptel-tool-block-test-pending-shows-the-request ()
+  "A running block's body is the whole call, not just the header's summary.
+
+The header is one line and has to cut a long command; the body does not,
+so opening the block while the call runs shows exactly what was sent.
+The body is not propertized with the call's tool property until the
+result is in, so nothing reads a half-written block."
+  (gptel-tool-block-test-with-buffer nil
+    (let* ((command (concat "go test ./... -run TestSomethingVeryLong "
+                            "-count=1 -v 2>&1 | grep -E 'PASS|FAIL' | head -50"))
+           (tool (gptel-tool-block-test-tool
+                  "Bash" (lambda (_cb _cmd) nil) :async t :timeout 600))
+           (fsm (gptel-tool-block-test-dispatch
+                 buf (list tool)
+                 (list (list :id "r1" :name "Bash"
+                             :args (list :command command)))))
+           (call (car (plist-get (gptel-fsm-info fsm) :tool-use))))
+      ;; the header is cut short, and says so
+      (should (string-match-p "\\.\\.\\.)" (gptel-tool-block-test-header buf)))
+      (should-not (string-match-p (regexp-quote "head -50") 
+                                  (gptel-tool-block-test-header buf)))
+      ;; the body is the whole request
+      (should (string-match-p (regexp-quote command)
+                              (gptel-tool-block-test-block buf)))
+      ;; and carries no tool property until the result is in
+      (should-not (with-current-buffer buf
+                    (get-text-property
+                     (gptel-tool-block-test-line-of buf ":name \"Bash\"")
+                     'gptel))))))
+
+(ert-deftest gptel-tool-block-test-fold-option-off ()
+  "With `gptel-tool-block-fold' off a running block is written out in full."
+  (skip-unless (fboundp 'org-fold-folded-p))
+  (let ((gptel-tool-block-fold nil))
+    (gptel-tool-block-test-with-buffer nil
+      (let* ((tool (gptel-tool-block-test-tool
+                    "Slow" (lambda (_cb _path) nil) :async t :timeout 60)))
+        (gptel-tool-block-test-dispatch
+         buf (list tool)
+         (list (list :id "f3" :name "Slow" :args '(:path "p"))))
+        (should-not (gptel-tool-block-test-folded-lines buf))))))
 
 ;;;; Saving in the middle of a call
 

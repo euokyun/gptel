@@ -1514,9 +1514,9 @@ Tests passed: 42
 
 A call that does not finish cleanly says so in the same place, in the header (=120s, timed out=, =7s, aborted=, =7s, request timed out=, =3s, error=) and in the body, which holds what became of it instead of a result.  =aborted= means the request ended before the call returned, =request timed out= that ~gptel-request-timeout~ ran out for the whole request, and =error= that the tool signalled.  This is the whole of the display: there is no other rendering of a running call in the buffer.
 
-A finished block is folded, and a running one is not.  Folding hides the block rather than toggling it, so a block you folded (or one folded by =org-fold-hide-block-all= in =gptel-mode-hook=) stays folded when its result arrives; =TAB= on the block opens it again.
+A block starts out folded, and a finished one is folded again.  A running call therefore takes one line -- its header -- and its body, the call itself in the same form the result block carries, is one =TAB= away.  Folding hides the block rather than toggling it, so a block you folded (or one folded by =org-fold-hide-block-all= in =gptel-mode-hook=) stays folded when its result arrives, and =TAB= on the block opens it again.
 
-The options that describe this are =gptel-tool-result-duration=, which turns the duration in a finished block's header on or off, and =gptel-tool-block-refresh-interval= (one second by default), which is how often a running call's header is updated; set the latter to =nil= to stop the clock and leave the header as it was when the call started.  Hovering a header shows the same information as a tooltip: when the call started, how long it has been running or took, and the limit it is under.
+The options that describe this are =gptel-tool-result-duration=, which turns the duration in a finished block's header on or off, =gptel-tool-block-fold=, which decides whether a block starts out folded, and =gptel-tool-block-refresh-interval= (one second by default), which is how often a running call's header is updated; set the latter to =nil= to stop the clock and leave the header as it was when the call started.  Hovering a header shows the same information as a tooltip: when the call started, how long it has been running or took, and the limit it is under.
 
 While a response streams, its text is read-only (=gptel-protect-response=) and is kept out of the undo history (=gptel-suppress-response-undo=), so that a stray keystroke cannot land in the middle of the answer and =undo= reaches your own last edit rather than a chunk of the model's output.  Neither covers the rest of the buffer: the next prompt goes below the response and is editable and undoable as usual, text you type does not inherit the lock, and both are lifted when the response is complete.
 
@@ -1874,6 +1874,7 @@ Other Emacs clients for LLMs prescribe the format of the interaction (a comint s
 | =gptel-confirm-tool-calls=          | Confirm all tool calls?                                               |
 | =gptel-include-tool-results=        | Include tool results in the LLM response?                             |
 | =gptel-tool-block-refresh-interval= | Seconds between updates of a running call's elapsed time              |
+| =gptel-tool-block-fold=             | Fold a tool call block as it is created                               |
 | =gptel-tool-result-duration=        | Show how long each tool call took in its result block                 |
 | =gptel-tool-timeout=                | Seconds to allow a single tool call to run                            |
 | =gptel-tool-max-result-chars=       | Longest tool result to send to the LLM                                |

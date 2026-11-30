@@ -2784,6 +2784,7 @@ USE-MINIBUFFER is non-nil)."
           prompt-ov)))))
 
 (defvar gptel-tool-result-duration)     ;Defined with the tool block options below
+(defvar gptel-tool-block-fold)          ;Likewise
 
 (defun gptel--tool-call-display-string (name args)
   "Return the one-line text that shows a call to NAME with ARGS.
@@ -2973,18 +2974,22 @@ of its own to consult."
                             when (gptel-tool-include spec)
                             collect (gptel-tool-name spec))))))
 
-(defun gptel--tool-block-call-string (tool-call)
+(defun gptel--tool-block-call-string (tool-call &optional width)
   "Return the one-line call text that TOOL-CALL's block header shows.
 
-The call is truncated to part of the window's width, as it always has
-been: a call to a tool like `Write' carries a whole file, which is not
-going to fit on the header line."
+WIDTH, when given, is the number of columns the text may take; by
+default it is the width that is left of the window after room for what
+the header says after the call -- the count or the duration.  The call
+has to be cut: a call to a tool like `Write' carries a whole file, and
+the header is one line.  What is cut is in the body, which holds the
+whole request while the call runs, see
+`gptel--tool-block-call-body-string'."
   (string-replace
    "\n" " "
    (truncate-string-to-width
     (gptel--tool-call-display-string (plist-get tool-call :name)
                                      (plist-get tool-call :args))
-    (floor (* (window-width) 0.6)) 0 nil " ...)")))
+    (or width (max 20 (- (window-width) 16))) 0 nil " ...)")))
 
 (defun gptel--tool-block-header-properties (tool-call info)
   "Return the text properties of TOOL-CALL's block header line, from INFO.
@@ -3044,6 +3049,24 @@ is what `gptel--tool-block-fill' writes."
         (concat "\n" line "\n")
       (propertize (concat "\n" line "\n")
                   'gptel 'ignore 'keymap gptel--markdown-block-map))))
+
+(defun gptel--tool-block-call-body-string (name args)
+  "Return the body a running tool call block shows for NAME and ARGS.
+
+A block is inserted before its call runs, and its body is the call
+itself: the header line is a summary cut to fit one line, and the body
+is the whole request, so that opening the block -- or reading the
+transcript -- shows what was actually sent.  The result is appended to
+this text when the call returns, see `gptel--tool-block-body-string'.
+
+The text is not propertized: a running call's body does not carry the
+`gptel' tool property, so that gptel reads nothing from a block whose
+result is not in, see `gptel--insert-tool-block'.  It is escaped the
+way the finished body is, so that the two are the same text."
+  (let ((call (prin1-to-string `(:name ,name :args ,args))))
+    (if (derived-mode-p 'org-mode)
+        (org-escape-code-in-string (concat "\n" call "\n"))
+      (concat "\n" call "\n"))))
 
 (defun gptel--tool-block-body-string (name args id result)
   "Return the body of a tool call block, propertized for gptel.
@@ -3329,7 +3352,11 @@ be shown in the buffer anyway."
                 (setq header-start (point))
                 (insert (gptel--tool-block-header-string tool-call info))
                 (setq body-start (point))
-                (insert "\n")           ;the empty body: one blank line
+                ;; The body is the call: the header is one truncated line,
+                ;; and this is the whole request, see
+                ;; `gptel--tool-block-call-body-string'.
+                (insert (gptel--tool-block-call-body-string
+                         (plist-get tool-call :name) (plist-get tool-call :args)))
                 (setq body-end (point))
                 (insert (gptel--tool-block-end-string))
                 (setq block-end (point))
@@ -3363,6 +3390,11 @@ be shown in the buffer anyway."
                 (unless (memq tool-call gptel--tool-blocks)
                   (push tool-call gptel--tool-blocks))
                 (gptel--tool-block-schedule)
+                ;; A running call takes one line unless the reader opens it:
+                ;; its body is the call, see
+                ;; `gptel--tool-block-call-body-string'.
+                (when gptel-tool-block-fold
+                  (gptel--fold-block-at block-end))
                 t))))))))
 
 (defun gptel--tool-block-tick (buffer)
@@ -3650,6 +3682,25 @@ would read \"0s\".
 gptel strips these header lines before sending the buffer to the
 LLM, see `gptel-org--strip-block-headers', so the duration is for
 the reader of the transcript and never reaches the model."
+  :type 'boolean
+  :group 'gptel)
+
+(defcustom gptel-tool-block-fold t
+  "Whether to fold a tool call block as it is created.
+
+When non-nil, a block starts out folded, so that a running call takes
+one line -- its header -- and the rest of the response stays readable
+while several calls run at once.  The body of a running block is the
+call itself, so opening it (`TAB' in Org) shows the whole request: the
+arguments the header line had to cut short.
+
+Folding hides the body, not the block: the header line stays visible,
+and it is the header that says which tool is running and for how long.
+A block whose result has arrived is folded too, so a long conversation
+does not fill the buffer with tool output.
+
+Set this to nil to have blocks written out in full as they are
+created."
   :type 'boolean
   :group 'gptel)
 
