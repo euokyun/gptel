@@ -1520,6 +1520,8 @@ A block starts out folded, and a finished one is folded again.  A running call t
 
 The options that describe this are =gptel-tool-result-duration=, which turns the duration in a finished block's header on or off, =gptel-tool-block-fold=, which decides whether a block starts out folded, and =gptel-tool-block-refresh-interval= (one second by default), which is how often a running call's header is updated; set the latter to =nil= to stop the clock and leave the header as it was when the call started.  Hovering a header shows the same information as a tooltip: when the call started, how long it has been running or took, and the limit it is under.
 
+A tool call can be made while the model is still reasoning, and its block is then written inside the reasoning block.  Org folds a block by hiding its body, so folding a block that is inside a folded block splits the enclosing fold into pieces: what you see is then no longer what the block is, and =TAB= on one piece shows and hides text that is not its own.  gptel does not fold a block that an enclosing fold already hides, and folds on its own only blocks that stand alone.  For the same reason, =gptel-mode-hook= is the wrong place for =org-fold-hide-block-all=; set =gptel-org-fold-blocks-on-enable= (or call =M-x gptel-org-fold-blocks=, which folds the outermost blocks only, one fold each) instead.  =gptel-reasoning-block-fold= turns the folding of reasoning blocks off altogether.
+
 While a response streams, its text is read-only (=gptel-protect-response=) and is kept out of the undo history (=gptel-suppress-response-undo=), so that a stray keystroke cannot land in the middle of the answer and =undo= reaches your own last edit rather than a chunk of the model's output.  Neither covers the rest of the buffer: the next prompt goes below the response and is editable and undoable as usual, text you type does not inherit the lock, and both are lifted when the response is complete.
 
 These header lines are stripped before the buffer is sent to the LLM, so none of this reaches the model: it is for the reader of the transcript.
@@ -1877,6 +1879,8 @@ Other Emacs clients for LLMs prescribe the format of the interaction (a comint s
 | =gptel-include-tool-results=        | Include tool results in the LLM response?                             |
 | =gptel-tool-block-refresh-interval= | Seconds between updates of a running call's elapsed time              |
 | =gptel-tool-block-fold=             | Fold a tool call block as it is created                               |
+| =gptel-reasoning-block-fold=        | Fold a reasoning block when its stream ends                           |
+| =gptel-org-fold-blocks-on-enable=   | Fold the conversation's outermost blocks when =gptel-mode= turns on   |
 | =gptel-tool-result-duration=        | Show how long each tool call took in its result block                 |
 | =gptel-tool-timeout=                | Seconds to allow a single tool call to run                            |
 | =gptel-tool-max-result-chars=       | Longest tool result to send to the LLM                                |

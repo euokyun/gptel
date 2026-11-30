@@ -69,6 +69,7 @@
 (declare-function so-long-revert "so-long" ())
 (declare-function so-long-remember-all "so-long" (&optional reset))
 (declare-function so-long-mode-line-info "so-long" ())
+(declare-function gptel--enclosing-block "gptel")
 (declare-function org-entry-get "org")
 (declare-function org-entry-put "org")
 (declare-function org-with-wide-buffer "org-macs" nil t)
@@ -1639,6 +1640,30 @@ after the last chunk: a block the stream did not close is closed by
             ;; the converter knows to wait for.
             (when info
               (gptel--org-src-open-record info src-open))))))))
+
+;;;###autoload
+(defun gptel-org-fold-blocks ()
+  "Fold every block in the buffer that has no block around it.
+
+This is what `org-fold-hide-block-all' is for, done in a way that a
+gptel buffer can take.  Org folds a block by hiding its body, and
+folding a block that is inside a folded block splits the enclosing
+fold into pieces -- pieces whose boundaries are the inner blocks', so
+that what the reader sees is no longer what any block is, and toggling
+one of them shows and hides text that is not its own.
+
+A gptel response has nested blocks: a tool call is made inside a
+reasoning block, and its block is written there.  Folding the outer
+block hides the inner ones anyway, so folding them on their own only
+costs the buffer its structure.  This folds the outermost blocks, one
+fold each, and leaves the inner ones to the fold around them."
+  (interactive)
+  (require 'gptel)
+  (org-fold-core-region (point-min) (point-max) nil 'block)
+  (org-block-map
+   (lambda ()
+     (unless (gptel--enclosing-block (org-element-at-point))
+       (org-fold-hide-block-toggle t)))))
 
 (provide 'gptel-org)
 ;;; gptel-org.el ends here

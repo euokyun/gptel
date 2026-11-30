@@ -48,6 +48,30 @@
   response: nil (never), ~file~ (save the buffer's visited file) or
   ~temp-file~ (save a copy to a temporary file; not implemented yet).
 
+- New option ~gptel-reasoning-block-fold~, non-nil by default: whether
+  a reasoning block is folded when the reasoning stream ends.  The block
+  is written open, as it arrives, and folding it once it is closed keeps
+  a long deliberation to one line.  Set it to nil to leave reasoning
+  blocks open.
+
+- New option ~gptel-org-fold-blocks-on-enable~, nil by default: whether
+  to fold the blocks of a session buffer when ~gptel-mode~ is enabled --
+  one fold for each outermost block, so that a resumed conversation
+  opens at its conversation and not at its tool output.
+
+- New command ~gptel-org-fold-blocks~, for buffers whose
+  ~gptel-mode-hook~ folds the conversation with
+  ~org-fold-hide-block-all~.  A gptel response nests blocks -- a tool
+  call block is written inside a reasoning block -- and folding a block
+  that is inside a folded block splits the enclosing fold into pieces,
+  so that Org then holds a chain of folds whose boundaries are the
+  inner blocks' rather than the block's.  What the reader sees stops
+  matching what the block is, and toggling one piece shows and hides
+  text that is not its own.  ~gptel-org-fold-blocks~ folds the
+  outermost blocks only, one fold each, and the inner ones are hidden
+  by the fold around them.  gptel itself no longer folds a block that
+  an enclosing fold already hides, for the same reason.
+
 - New option ~gptel-tool-call-prompt-policy~, controlling the prompts
   a tool function may raise while it runs -- the confirmation a tool
   like ~write-file~ asks for, for example.  The default, ~approve~,

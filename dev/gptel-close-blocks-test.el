@@ -382,5 +382,131 @@ The block is closed once, and the closer has nothing left to close."
        (gptel--close-unterminated-blocks info)
        (should (equal before (gptel-cbt-text)))))))
 
+(defun gptel-cbt-folds (&optional buffer)
+  "Return the (START . END) of the folds in BUFFER, default current."
+  (with-current-buffer (or buffer (current-buffer))
+    (mapcar (lambda (ov) (cons (overlay-start ov) (overlay-end ov)))
+            (cl-remove-if-not (lambda (ov) (overlay-get ov 'invisible))
+                              (overlays-in (point-min) (point-max))))))
+
+(defun gptel-cbt-stray-folds (&optional buffer)
+  "Return the folds in BUFFER that begin inside a line.
+
+Org starts a block's fold at the end of its opening line, on the
+newline, so a fold that begins strictly inside a line hides part of
+that line -- part of a header, say -- and no toggle of the block brings
+it back."
+  (with-current-buffer (or buffer (current-buffer))
+    (cl-loop for (beg . _) in (gptel-cbt-folds)
+             when (and (> beg (save-excursion (goto-char beg)
+                                             (line-beginning-position)))
+                       (< beg (save-excursion (goto-char beg)
+                                              (line-end-position))))
+             collect beg)))
+
+;;;; Folding the blocks
+
+(ert-deftest gptel-close-blocks-test-reasoning-fold-option ()
+  "`gptel-reasoning-block-fold' decides whether the block is folded.
+
+The block is open while the reasoning streams and closed when the stream
+ends; folding it then is a display choice, and the option is where gptel
+makes it."
+  (gptel-cbt-with-buffer
+   (let ((info (gptel-cbt-info buf :include-reasoning t))
+         (gptel-reasoning-block-fold nil))
+     (gptel-cbt-reason "weighing it\n" info)
+     (gptel-cbt-reason-end info)
+     (should-not (gptel-cbt-folds)))
+   (let ((info (gptel-cbt-info buf :include-reasoning t))
+         (gptel-reasoning-block-fold t))
+     (gptel-cbt-reason "weighing it\n" info)
+     (gptel-cbt-reason-end info)
+     (should (gptel-cbt-folds))
+     ;; One fold, over the block's body: the header and the end line stay
+     ;; visible, and the text is untouched.
+     (should (= 1 (length (gptel-cbt-folds))))
+     (should (gptel-cbt-has "#+end_reasoning")))))
+
+(ert-deftest gptel-close-blocks-test-fold-on-enable ()
+  "Folding on enable folds the outermost blocks only, one fold each.
+
+Folding every block separately -- what `org-fold-hide-block-all' does --
+splits the fold of a block that contains another, so the buffer ends up
+with folds whose boundaries are the inner blocks' instead.  The blocks a
+gptel response nests -- a tool call inside a reasoning block -- are
+folded by the fold around them, and opening the outer block shows them
+whole."
+  (gptel-cbt-with-buffer
+   (let ((info (gptel-cbt-info buf :include-reasoning t))
+         (gptel-tool-block-fold nil))
+     (gptel-cbt-reason "weighing it\n" info)
+     (let ((call (list :id "f1" :name "Bash" :args '(:command "ls")
+                       :started (float-time))))
+       (gptel--insert-tool-block call info)
+       (gptel--tool-block-fill
+        call (gptel--tool-block-body-string "Bash" '(:command "ls") "f1"
+                                            "out\n")
+        info))
+     (gptel-cbt-reason-end info)
+     (should (= 4 (gptel-cbt-count "^#\\+\\(begin\\|end\\)_"))))
+   ;; Four block lines: reasoning begin/end and tool begin/end, the tool
+   ;; block inside the reasoning block.  One outermost block.
+   (let ((gptel-org-fold-blocks-on-enable t))
+     (gptel-mode -1)
+     (gptel-mode 1)
+     (should (= 1 (length (gptel-cbt-folds)))))))
+
+(ert-deftest gptel-close-blocks-test-fold-keeps-nested-blocks ()
+  "A folded reasoning block holds its tool blocks in one fold.
+
+The tool call's block is folded while the call runs; when the reasoning
+stream ends, gptel folds the block the call was made in, and that fold
+covers the inner one.  Org then holds a single fold whose boundaries are
+the reasoning block's -- not a chain of folds whose boundaries are the
+inner blocks'.  Opening it shows the call whole."
+  (gptel-cbt-with-buffer
+   (let* ((info (gptel-cbt-info buf :include-reasoning t))
+          (call (list :id "n1" :name "Bash" :args '(:command "ls")
+                      :started (float-time))))
+     (gptel-cbt-reason "weighing it\n" info)
+     (gptel--insert-tool-block call info)
+     (gptel--tool-block-fill
+      call (gptel--tool-block-body-string "Bash" '(:command "ls") "n1"
+                                          "out\n")
+      info)
+     (gptel-cbt-reason-end info)
+     (should (= 1 (length (gptel-cbt-folds))))
+     ;; No fold starts inside a line: a fold that does hides part of a
+     ;; header, and no toggle of the block restores it.
+     (should-not (gptel-cbt-stray-folds))
+     ;; Opening it shows the call, header and body.
+     (goto-char (point-min))
+     (search-forward "#+end_reasoning")
+     (org-fold-hide-block-toggle)
+     (should (gptel-cbt-has "#+begin_tool (Bash :command \"ls\")\n"))
+     (should (gptel-cbt-has "out\n\n#+end_tool")))))
+
+(ert-deftest gptel-close-blocks-test-fold-does-not-edit ()
+  "Folding and unfolding a block leaves the text exactly as it was.
+
+Folding is display: it hides text, and the buffer's text -- and its
+modification state -- must be the same before and after, however many
+times the reader toggles.  A fold that edited the text would make the
+transcript disagree with the file, and a toggle must never lose a line."
+  (gptel-cbt-with-buffer
+   (let ((info (gptel-cbt-info buf :include-reasoning t)))
+     (gptel-cbt-reason "weighing it\n" info)
+     (gptel-cbt-reason-end info)
+     (let ((text (gptel-cbt-text))
+           (tick (buffer-chars-modified-tick)))
+       (dotimes (_ 3)
+         (goto-char (point-min))
+         (search-forward "#+end_reasoning")
+         (org-fold-hide-block-toggle)
+         (org-fold-hide-block-toggle))
+       (should (equal text (gptel-cbt-text)))
+       (should (= tick (buffer-chars-modified-tick)))))))
+
 (provide 'gptel-close-blocks-test)
 ;;; gptel-close-blocks-test.el ends here

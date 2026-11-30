@@ -203,7 +203,17 @@
 
 (declare-function org-escape-code-in-string "org-src")
 (declare-function org-fold-hide-block-toggle "org-fold")
+(declare-function org-fold-folded-p "org-fold")
+(declare-function org-fold-region "org-fold")
+(declare-function org-element-at-point "org-element")
+(declare-function org-element-lineage "org-element")
+(declare-function org-element-parent "org-element")
+(declare-function org-element-type "org-element")
+(declare-function org-element-contents-begin "org-element")
+(declare-function org-element-post-affiliated "org-element")
+(declare-function org-element-end "org-element")
 (declare-function gptel-org-set-topic "gptel-org")
+(declare-function gptel-org-fold-blocks "gptel-org")
 (declare-function gptel-org--save-state "gptel-org")
 (declare-function gptel-org--restore-state "gptel-org")
 (declare-function gptel-org--annotate-links "gptel-org")
@@ -330,6 +340,46 @@ This applies to Org buffers only; markdown fences are left alone."
           (const :tag "Always" t)
           (const :tag "Only for aborted or failed responses" aborted)
           (const :tag "Never" nil))
+  :group 'gptel)
+
+(defcustom gptel-reasoning-block-fold t
+  "Whether to fold a reasoning block when its stream ends.
+
+A reasoning block is written as it arrives -- gptel opens it, fills it
+with the model's reasoning, and closes it when the backend reports the
+end of the reasoning stream -- so it is open while it streams.  Once it
+is closed, folding it keeps a long deliberation to one line, with the
+model's answer below it.
+
+Set this to nil to leave reasoning blocks open.  Note that a gptel
+response nests its blocks: a tool call made while the model reasons is
+written as a block inside the reasoning block.  Org cannot fold the
+inner block without splitting the fold of the outer one, so folding is
+worth turning off in a buffer where the structure of the blocks matters
+more than their length.  See also `gptel-tool-block-fold' for tool call
+blocks, and `gptel-org-fold-blocks-on-enable'."
+  :type 'boolean
+  :group 'gptel)
+
+(defcustom gptel-org-fold-blocks-on-enable nil
+  "Whether to fold the conversation's blocks when `gptel-mode' is enabled.
+
+This is the folding a reader usually wants in a session buffer: the
+blocks a resumed conversation arrived with are folded, one fold for
+each outermost block, so that the file opens at its conversation and
+not at its tool output.
+
+It is here as an option because the obvious way to get it --
+=org-fold-hide-block-all= in `gptel-mode-hook= -- damages a gptel
+buffer: it folds every block on its own, including blocks that are
+nested in other blocks, and Org folds a block by hiding its body, so
+folding a block inside a folded block splits the enclosing fold into
+pieces.  What the reader then sees is no longer what the block is, and
+toggling one piece shows and hides text that is not its own.  gptel
+folds the outermost blocks only, see `gptel-org-fold-blocks'.
+
+The value is a boolean; the default leaves the buffer as it was."
+  :type 'boolean
   :group 'gptel)
 
 (defcustom gptel-post-stream-hook nil
@@ -1336,6 +1386,14 @@ TOKENS-FULL is the cumulative token usage for the request (so far)."
                   0 (list 'face nil 'keymap gptel--markdown-block-map))))
           (jit-lock-register 'gptel-markdown--annotate-links)))
         (gptel--restore-state)
+        ;; Folding here is a package option, not a hook the user has to
+        ;; write: the obvious hook -- `org-fold-hide-block-all' in
+        ;; `gptel-mode-hook' -- splits the folds of blocks that are nested
+        ;; in other blocks, see `gptel-org-fold-blocks-on-enable'.
+        (when (and gptel-org-fold-blocks-on-enable
+                   (derived-mode-p 'org-mode)
+                   (require 'gptel-org nil t))
+          (gptel-org-fold-blocks))
         (if gptel-use-header-line
             (progn (setq gptel--old-header-line header-line-format)
                    (gptel-use-header-line))
@@ -2505,14 +2563,10 @@ Optional RAW disables text properties and transformation."
                  (gptel--insert-response (concat separator (car blocks)) info t)
                  (gptel--insert-response text info)
                  (gptel--insert-response (cdr blocks) info t))
-               (save-excursion
-                 (goto-char (plist-get info :tracking-marker))
-                 (if (derived-mode-p 'org-mode) ;fold block
-                     (progn (search-backward "#+end_reasoning" start-marker t)
-                            (when (looking-at "^#\\+end_reasoning")
-                              (org-cycle)))
-                   (when (re-search-backward "^```" start-marker t)
-                     (gptel-markdown-cycle-block)))))))))
+               ;; The block is written whole here, so the fold is the one
+               ;; `gptel-reasoning-block-fold' asks for.
+               (gptel--fold-reasoning-block (plist-get info :tracking-marker)
+                                            (marker-position start-marker)))))))
       (`(tool-call . ,tool-calls)
        (gptel--display-tool-calls tool-calls info))
       (`(tool-result . ,tool-results)
@@ -2702,15 +2756,10 @@ for streaming responses only."
                          gptel-response-separator)
                  info t)
                 (plist-put info :reasoning-open nil)
-                (ignore-errors          ;fold block
-                  (save-excursion
-                    (goto-char tracking-marker)
-                    (if (derived-mode-p 'org-mode)
-                        (progn (search-backward "#+end_reasoning" start-marker t)
-                               (when (looking-at "^#\\+end_reasoning")
-                                 (org-cycle)))
-                      (when (re-search-backward "^```" start-marker t)
-                        (gptel-markdown-cycle-block))))))
+                ;; The fold is what `gptel-reasoning-block-fold' asks for.
+                (gptel--fold-reasoning-block
+                 (plist-get info :tracking-marker)
+                 (marker-position start-marker)))
             (unless (plist-get info :reasoning-open)
               (gptel-curl--stream-insert-response
                (concat (gptel--block-separator info)
@@ -3446,35 +3495,127 @@ given up on, and its block will not be written to again."
       (gptel--tool-block-fold-drop-strays tool-call)
       t)))
 
-(defun gptel--fold-block-at (pos)
+(defun gptel--enclosing-block (element)
+  "Return the block that encloses ELEMENT, or nil.
+
+Org 9.7 and later have `org-element-parent'; the versions before it
+only have `org-element-lineage', which needs to be told what to look
+for.  Nil is returned when the buffer's Org cannot say -- an Org older
+than either -- rather than signalling: this only decides whether a
+block is folded on its own, and folding it anyway is what gptel did
+before there was a choice."
+  (let ((up (cond ((fboundp 'org-element-parent) #'org-element-parent)
+                  ((fboundp 'org-element-lineage)
+                   (lambda (el) (car (org-element-lineage el '(special-block))))))))
+    (when up
+      (ignore-errors
+        (let ((parent (funcall up element)))
+          (while (and parent
+                      (not (eq (org-element-type parent) 'special-block)))
+            (setq parent (funcall up parent)))
+          parent)))))
+
+(defun gptel--folded-enclosing-block ()
+  "Return the block around point if it is folded, or nil.
+
+Point is at the end line of a block.  A block is folded when the text
+just past its opening line is hidden, which is what a fold of it does:
+what is looked for is a block around that one, since folding that
+enclosing block is what hides this one."
+  (when-let* ((element (and (fboundp 'org-element-at-point)
+                            (fboundp 'org-fold-region)
+                            (fboundp 'org-element-contents-begin)
+                            (fboundp 'org-fold-folded-p)
+                            (ignore-errors (org-element-at-point))))
+              (parent (gptel--enclosing-block element))
+              (body (org-element-contents-begin parent))
+              (body (min (1+ body) (point-max)))
+              ((org-fold-folded-p body 'block)))
+    parent))
+
+(defun gptel--refold-enclosing-block (parent)
+  "Fold the block PARENT again, as the one fold that hides its contents.
+
+The range folded is the one Org uses for a block of PARENT's kind: from
+the end of its opening line to the end of its closing line.  Folding it
+drops the folds inside it, so a block that Org holds as a chain of
+folds -- one per block folded within it -- becomes a single fold
+again."
+  (let ((start (save-excursion (goto-char (org-element-post-affiliated parent))
+                               (line-end-position)))
+        (end (save-excursion (goto-char (org-element-end parent))
+                             (skip-chars-backward " \t\n")
+                             (line-end-position))))
+    (when (< start end)
+      (org-fold-region start end nil 'block)
+      (org-fold-region start end t 'block))))
+
+(defun gptel--fold-block-at (pos &optional kind)
   "Fold the block that ends at POS, if POS ends one.
 
-POS is the position of the end line of a tool call block, or of the
-line after it: a tool call's block is folded once the call is over,
-and only then -- a block that is still being written is left open, so
-that the reader sees its body arrive.
+POS is the beginning of a block's end line, or of the line after it.
+KIND says which block's end line to look for: `tool' (the default) for
+a tool call block, `reasoning' for a reasoning block.
+
+A tool call's block is folded once the call is over, and only then -- a
+block that is still being written is left open, so that the reader sees
+its body arrive.  A reasoning block is folded when the reasoning stream
+ends, see `gptel-reasoning-block-fold'.
 
 The fold is applied, not toggled: a block the user has closed stays
 closed when its result arrives, and one the user has opened is folded
 once, when the call is over.  A fold that is already there is dropped
 and applied again, because it may have been applied while the body was
 still empty, in which case it no longer covers the block -- and hiding
-a block that Org already holds folded does not repair that."
+a block that Org already holds folded does not repair that.
+
+A block that an enclosing fold already hides is not folded separately:
+folding a block inside a folded block splits the enclosing fold, and
+Org then holds a chain of folds whose boundaries are the inner blocks'
+-- so that what the reader sees no longer matches what the block is,
+and toggling one of them shows and hides text that is not its own.
+This is what `org-fold-hide-block-all', often in `gptel-mode-hook',
+leaves behind in a buffer of nested blocks.  The enclosing fold is
+applied again instead, which merges the chain into one fold."
   (ignore-errors
     (save-excursion
       (goto-char pos)
-      (forward-line -1)
-      (if (derived-mode-p 'org-mode)
-          (when (looking-at-p "^#\\+end_tool")
-            ;; `org-fold-hide-block-toggle' arrived in Org 9.6, with the
-            ;; folding it belongs to.  Its FORCE argument takes `off', to
-            ;; show the block, or anything else, to hide it.
-            (if (fboundp 'org-fold-hide-block-toggle)
-                (progn (org-fold-hide-block-toggle 'off t)
-                       (org-fold-hide-block-toggle t t))
-              (org-cycle)))
-        (when (looking-at-p "^```")
-          (gptel-markdown-cycle-block 'fold))))))
+      (let ((end-line (if (eq kind 'reasoning)
+                          "^#\\+end_reasoning"
+                        "^#\\+end_tool")))
+        (unless (looking-at-p end-line) (forward-line -1))
+        (if (derived-mode-p 'org-mode)
+            (when (looking-at-p end-line)
+              ;; A block that an enclosing fold already hides is not folded
+              ;; on its own: the enclosing block is folded again instead.
+              (if-let* ((parent (gptel--folded-enclosing-block)))
+                  (gptel--refold-enclosing-block parent)
+                ;; `org-fold-hide-block-toggle' arrived in Org 9.6, with
+                ;; the folding it belongs to.  Its FORCE argument takes
+                ;; `off', to show the block, or anything else, to hide it.
+                (if (fboundp 'org-fold-hide-block-toggle)
+                    (progn (org-fold-hide-block-toggle 'off t)
+                           (org-fold-hide-block-toggle t t))
+                  (org-cycle))))
+          (when (looking-at-p "^```")
+            (gptel-markdown-cycle-block 'fold)))))))
+
+(defun gptel--fold-reasoning-block (pos &optional limit)
+  "Fold the reasoning block whose end line is the last one before POS.
+
+POS is where the response continues after the block, and LIMIT -- the
+start of the response -- keeps the search inside it.  Nothing is done
+when `gptel-reasoning-block-fold' is nil, or when there is no end line
+between LIMIT and POS: a block gptel did not write is not its to fold."
+  (when gptel-reasoning-block-fold
+    (ignore-errors
+      (save-excursion
+        (goto-char pos)
+        (if (derived-mode-p 'org-mode)
+            (when (search-backward "#+end_reasoning" limit t)
+              (gptel--fold-block-at (line-beginning-position) 'reasoning))
+          (when (re-search-backward "^```" limit t)
+            (gptel-markdown-cycle-block)))))))
 
 (defvar gptel--tool-progress-alist nil
   "Alist mapping tool names to functions that show a running call.
