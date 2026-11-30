@@ -357,6 +357,78 @@ its body alone."
       (should (gptel-tool-block-test-balanced-p buf))
       (should (eq 'DONE (gptel-fsm-state fsm))))))
 
+;;;; A tool that shows its own call
+
+(ert-deftest gptel-tool-block-test-tool-progress ()
+  "A tool with a display of its own draws it inside the block.
+
+A call is shown in its block while it runs, and a block has a body, not
+a changing display.  A tool whose calls change as they run registers a
+SETUP and a TEARDOWN, see `gptel--tool-progress-alist': the block stays
+the container of the call -- header, request, result -- and the tool's
+display goes in it, anchored at the call's `:block-body', which is left
+unfolded while the call runs so that the display is visible.  The tool
+reaches its handle through `gptel--current-tool-call', and the display
+is gone when the result is in."
+  (gptel-tool-block-test-with-buffer nil
+    (let* ((deliver nil)
+           (handle nil) (anchor nil) (torn nil)
+           (seen-handle nil)
+           (setup (lambda (tool-call _info)
+                    (setq anchor (plist-get tool-call :block-body))
+                    (setq handle
+                          (make-overlay (plist-get tool-call :block-body)
+                                        (plist-get tool-call :block-body)))
+                    (overlay-put handle 'after-string "…task running\n")
+                    handle))
+           (teardown (lambda (ov)
+                       (setq torn t)
+                       (when (overlayp ov) (delete-overlay ov))))
+           (tool (gptel-tool-block-test-tool
+                  "Agent" (lambda (cb _path)
+                            (setq deliver cb)
+                            (setq seen-handle
+                                  (plist-get gptel--current-tool-call
+                                             :progress-handle)))
+                  :async t :timeout 600)))
+      (unwind-protect
+          (progn
+            (setf (alist-get "Agent" gptel--tool-progress-alist nil nil #'equal)
+                  (list setup teardown))
+            (let ((fsm (gptel-tool-block-test-dispatch
+                        buf (list tool)
+                        (list (list :id "p1" :name "Agent"
+                                    :args '(:path "p"))))))
+              ;; The block is there, and it is the container: the call is in
+              ;; its body, and the tool was given that position to draw at.
+              (should (string-prefix-p "#+begin_tool (Agent :path \"p\")"
+                                       (gptel-tool-block-test-header buf)))
+              (should (markerp anchor))
+              (should (equal (with-current-buffer buf
+                               (char-after (marker-position anchor)))
+                             ?\n))
+              (should (eq handle seen-handle))
+              ;; A block whose call has a display is not folded, or the
+              ;; display would be hidden with the body it is anchored in.
+              (should-not (gptel-tool-block-test-folded-lines buf))
+              (should-not torn)
+              (should (eq (overlay-buffer handle) buf))
+              ;; The result ends the display and fills the block in, as for
+              ;; any other tool: the transcript keeps one call, not two.
+              (funcall deliver "agent-out")
+              (should torn)
+              (should-not (overlay-buffer handle))
+              (should (string-match-p "(:name \"Agent\" :args (:path \"p\"))"
+                                      (gptel-tool-block-test-block buf)))
+              (should (string-match-p "agent-out"
+                                      (gptel-tool-block-test-block buf)))
+              (should (gptel-tool-block-test-folded-p
+                       buf (gptel-tool-block-test-line-of buf "agent-out")))
+              (should (gptel-tool-block-test-balanced-p buf))
+              (should (eq 'DONE (gptel-fsm-state fsm)))))
+        (setf (alist-get "Agent" gptel--tool-progress-alist nil nil #'equal)
+              nil)))))
+
 ;;;; Several calls in one message
 
 (ert-deftest gptel-tool-block-test-concurrent-calls ()

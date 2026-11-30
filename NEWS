@@ -73,7 +73,9 @@
   finished, and so is a call you accept from the confirmation prompt.
   The block is the only display of a running call: there is no second
   rendering of it elsewhere in the buffer, and nothing is left behind if
-  the request fails or is aborted.
+  the request fails or is aborted.  A tool whose calls change while they
+  run keeps a display of its own, and that display goes inside the block
+  rather than beside it, see ~gptel--tool-progress-alist~ below.
 
   The body of a running block is the call itself -- the same form the
   result block carries, `(:name "Bash" :args (:command "..."))' -- so
@@ -117,6 +119,18 @@
   while an asynchronous tool runs.  Times are shown in whole seconds, so
   there is nothing to gain from a shorter interval; make it longer to
   have the header change less often.  Set it to nil to stop the clock.
+
+- New variable ~gptel--tool-progress-alist~, where a package says that a
+  tool of its own displays its calls while they run.  A call is shown in
+  the block that holds its result, and a block has a body, not a
+  changing display: a tool whose calls change -- a sub-agent reporting
+  what it is waiting for, say -- registers a SETUP and a TEARDOWN there,
+  and the block becomes the container of that display instead of a
+  second one.  The display is anchored at the call's ~:block-body~, the
+  block is left unfolded while such a call runs, and the display is
+  removed when the call is over.  The tool reaches its own display as
+  ~(plist-get gptel--current-tool-call :progress-handle)~ while its
+  function runs.  This API is experimental.
 
 - New option ~gptel-protect-response~, non-nil by default: the text of a
   response is read-only while it streams, so that a stray keystroke or a
