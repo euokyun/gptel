@@ -274,15 +274,19 @@
   effective limits, for display.
 
 - New option ~gptel-close-unterminated-blocks~, controlling what gptel
-  does with Org blocks that a response left open: =#+begin_reasoning=
-  or =#+begin_tool= when the response is aborted, times out or fails
-  before the block ends, and =#+begin_src= when a converted code fence
-  is cut off.  Such a block used to stay open, so Org -- and gptel's
-  own parsing of the buffer for the next request -- read the rest of
-  the conversation as part of it.  The default, ~t~, closes unfinished
-  blocks at the end of every response, inserting nothing when they are
-  already balanced.  ~aborted~ limits this to responses that did not
-  complete, and ~nil~ leaves the text alone.
+  does with the Org blocks that a response left open: =#+begin_reasoning=
+  when the reasoning stream did not end before the response did, and
+  =#+begin_src= when a converted code fence is cut off.  Such a block
+  used to stay open, so Org -- and gptel's own parsing of the buffer for
+  the next request -- read the rest of the conversation as part of it.
+  What is closed is what gptel opened itself, which is what the request
+  state records, and only where the response still shows it open: a
+  block header the model merely wrote -- a =#+begin_tool= in its
+  reasoning, say -- is left as it was written.  Tool call blocks are
+  closed by their call's result instead.  The default, ~t~, closes
+  unfinished blocks at the end of every response, inserting nothing
+  when gptel left none open.  ~aborted~ limits this to responses that
+  did not complete, and ~nil~ leaves the text alone.
 
 - gptel can now save and restore additional per-conversation state in
   Org buffers with the new abnormal hooks
@@ -316,6 +320,21 @@
   buffers for all supported MIME types.
 
 ** Notable bug fixes
+
+- A reasoning block that the model begins after it has already written
+  some of its response now starts on a line of its own, and the closing
+  line gptel writes always closes a block gptel opened.  Org reads
+  =#+begin_...= only at the beginning of a line, so a block that began
+  mid-line was not a block at all, and its =#+end_reasoning= was left as
+  a stray line with nothing to close -- read by Org as the end of
+  whatever block was open there.  A backend that reports the end of a
+  reasoning block gptel has no block for can no longer write one either.
+
+- Markdown to Org conversion of a response now happens on the
+  =url-retrieve= path as well.  The converter was put in the request
+  state with `plist-put', whose new head was thrown away when the
+  request state did not have the key yet, so the setting was lost and
+  the response was inserted unconverted.
 
 - Session state is now written at the very end of saving, after every
 - =so-long= can no longer replace the major mode of a gptel session

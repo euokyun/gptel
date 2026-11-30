@@ -300,19 +300,25 @@ received it current."
   "Whether to close Org blocks that the response left open.
 
 gptel inserts the closing `#+end_...' line of a block only when it
-knows that the block has ended: when the backend signals the end of a
-reasoning block, when a tool call result is complete, or, for
-converted code fences, when the stream ends.  A response that is
-aborted, that fails or that is cut off by the token limit therefore
-leaves `#+begin_reasoning', `#+begin_tool' or `#+begin_src' open, and
-Org -- including gptel's own parsing of the buffer for the next
-request -- reads the rest of the buffer as part of that block.
+knows that the block has ended: when the backend reports the end of a
+reasoning block, and when the code fence a converted source block came
+from is closed.  A response that is aborted, that fails or that is cut
+off by the token limit reports neither, leaving `#+begin_reasoning' or
+`#+begin_src' open, and Org -- including gptel's own parsing of the
+buffer for the next request -- reads the rest of the buffer as part of
+that block.
+
+Only blocks gptel opened itself are closed: a block header that is
+only text, such as a `#+begin_tool' the model wrote in its reasoning,
+is left as the model wrote it.  Tool call blocks are closed by their
+call's result, or by gptel when a call was still running as the request
+ended, so this option does not apply to them.
 
 The value can be
 
-  t        Close unfinished blocks at the end of every response.  No
-           text is inserted when the blocks are balanced, so this only
-           affects responses that were cut off.
+  t        Close the blocks gptel has left open at the end of every
+           response.  Nothing is inserted when it has none, so this
+           only affects responses that were cut off.
 
   aborted  Close them only for a response that did not complete, i.e.
            one that was aborted, timed out or failed.
@@ -1643,20 +1649,63 @@ buffer."
          (slot . 10)
          (body-function . select-window))))))
 
+(defun gptel--unterminated-block-p (name start end)
+  "Return non-nil if a `#+begin_NAME' block is left open between START and END.
+
+A block is open when the region holds more begin lines for NAME than
+end lines.  This says whether the text still shows a block that gptel
+recorded as opened: the record decides *which* blocks may be closed,
+see `gptel--close-unterminated-blocks', and this says whether there is
+one to close -- the user may have deleted the response, or a turn of
+the request may already have closed it."
+  (when (< start end)
+    (save-excursion
+      (goto-char start)
+      (let ((regexp (concat "^[ \t]*#\\+\\(begin\\|end\\)_"
+                            (regexp-quote name)
+                            "\\(?:[ \t\n]\\|$\\)"))
+            (open 0))
+        (while (re-search-forward regexp end t)
+          (if (equal (match-string 1) "begin")
+              (cl-incf open)
+            (cl-decf open)))
+        (> open 0)))))
+
 (defun gptel--close-unterminated-blocks (info &optional completed)
-  "Close Org blocks left open in INFO's response region.
+  "Close the Org blocks that INFO's response left open.
 
-gptel inserts a block's closing `#+end_...' line only when the backend
-reports the end of the block (`#+end_reasoning', `#+end_tool') or the
-end of the stream.  A response that is aborted, that times out, or
-whose stream dies therefore leaves `#+begin_reasoning',
-`#+begin_tool' or a converted code fence (`#+begin_src') without its
-closing line.  Org then reads the rest of the buffer -- and so does
-`gptel-org' when it builds the next request -- as block contents.
+gptel opens a block on purpose in two cases, and inserts its closing
+line only when it learns that the block has ended: a reasoning block
+when the backend reports the end of the reasoning stream, and a source
+block when the code fence it came from is closed.  A response that is
+aborted, that times out, or whose stream dies reports neither, so the
+block is left open -- `#+begin_reasoning' or `#+begin_src' with nothing
+to close it -- and Org then reads the rest of the buffer, and so does
+`gptel-org' when it builds the next request, as block contents.
 
-Append the missing closing lines, innermost block first.  Nothing is
-inserted when the region is balanced, so running this for every
-response is harmless.
+What is closed here is what gptel knows it opened, which is what INFO
+records: the reasoning block whose opening line gptel wrote and has not
+closed, see `:reasoning-open', and the source block the response
+converter is inside, see `:org-src-open' -- whether it came from a
+Markdown fence or from `#+begin_src' the model wrote.  A block header
+that is only text, such as a `#+begin_tool' the model wrote in its
+reasoning, is not one of them: gptel did not open it, so it is left as
+the model wrote it, and inserting a closing line would put text into
+the response that the model never wrote.  Tool call blocks are not
+closed here either: their end line is inserted with the block, and one
+whose call was still running when the request ended is closed by
+`gptel--close-tool-blocks'.
+
+What the record says is then checked against the text: a block is
+closed only if the response still shows it open, see
+`gptel--unterminated-block-p'.  The record outlives the text it
+describes -- the state is reused across the turns of a request, and
+the buffer may have been edited -- so it says which blocks to look for,
+and the text says whether one is there.
+
+Append the missing closing lines, innermost block first: a source block
+open inside a reasoning block is closed before it.  Nothing is inserted
+when nothing is open, so running this for every response is harmless.
 
 COMPLETED is non-nil for a response that finished normally, in which
 case only `gptel-close-unterminated-blocks' set to t applies.  See
@@ -1671,17 +1720,30 @@ that variable."
         (when (and (derived-mode-p 'org-mode)
                    (not (plist-get info :in-place))
                    (not buffer-read-only))
-          (let ((end (marker-position (or (plist-get info :tracking-marker)
-                                          start-marker)))
-                (open nil))
-            (save-excursion
-              (goto-char (marker-position start-marker))
-              (while (re-search-forward
-                      "^[ \t]*#\\+\\(begin\\|end\\)_\\([^ \t\n]+\\)" end t)
-                (let ((name (downcase (match-string 2))))
-                  (if (equal (match-string 1) "begin")
-                      (push name open)
-                    (when (equal (car open) name) (pop open))))))
+          (let* ((start (marker-position start-marker))
+                 (end (marker-position (or (plist-get info :tracking-marker)
+                                           start-marker)))
+                 ;; Innermost first, and only what gptel opened -- and only
+                 ;; where the response still shows it open, which is what
+                 ;; keeps a block gptel recorded from being closed twice: a
+                 ;; request reuses its state across turns, and an earlier
+                 ;; turn's reasoning block may already have been closed, or
+                 ;; the text may be gone from the buffer altogether.
+                 (open (delq nil
+                             (list (and (plist-get info :org-src-open)
+                                        (gptel--unterminated-block-p
+                                         "src" start end)
+                                        "src")
+                                   ;; `:reasoning-open' says that gptel wrote
+                                   ;; the block's opening line and has not
+                                   ;; written the one that closes it.  A
+                                   ;; marker would not say that: the reasoning
+                                   ;; may have been kept in a buffer of its
+                                   ;; own, with no block here at all.
+                                   (and (plist-get info :reasoning-open)
+                                        (gptel--unterminated-block-p
+                                         "reasoning" start end)
+                                        "reasoning")))))
             (when open
               (save-excursion
                 (when-let* ((tm (plist-get info :tracking-marker)))
@@ -1695,7 +1757,11 @@ that variable."
                                      open "\n")
                           "\n"))
                 (when-let* ((tm (plist-get info :tracking-marker)))
-                  (set-marker-insertion-type tm nil))))))))))
+                  (set-marker-insertion-type tm nil))
+                ;; The blocks are closed: gptel does not hold them open any
+                ;; more, and nothing is to close them a second time.
+                (plist-put info :reasoning-open nil)
+                (plist-put info :org-src-open nil)))))))))
 
 ;;;; State machine handlers
 ;; The next few functions are default state handlers for gptel-send, see
@@ -2417,10 +2483,10 @@ Optional RAW disables text properties and transformation."
                                    (plist-get info :include-reasoning))
                (save-excursion (goto-char (point-max)) (insert text)))
            (with-current-buffer (marker-buffer start-marker)
-             (let ((separator         ;Separate from response prefix if required
-                    (and (not tracking-marker) gptel-mode
-                         (not (string-suffix-p "\n" (gptel-response-prefix-string)))
-                         "\n"))
+             ;; `gptel--block-separator' keeps the block gptel is opening
+             ;; from starting in the middle of a line, which would leave the
+             ;; block's closing line here as a stray `#+end_reasoning'.
+             (let ((separator (gptel--block-separator info))
                    (blocks (if (derived-mode-p 'org-mode)
                                `("#+begin_reasoning\n" . ,(concat "\n#+end_reasoning"
                                                            gptel-response-separator))
@@ -2565,6 +2631,43 @@ INTERACTIVEP is t when gptel is called interactively."
 
 
 ;;; Reasoning content UI
+(defun gptel--response-mid-line-p (info)
+  "Return non-nil if INFO's response continues in the middle of a line.
+
+The position asked about is where the response's next text goes, and
+where a block that gptel opens now would begin.  It is asked of
+`:tracking-marker', which exists once the response has written text: a
+response that has not written any is put at the start of a line by
+`gptel-response-separator' and `gptel-response-prefix-string'."
+  (when-let* ((tm (plist-get info :tracking-marker))
+              (buffer (and (markerp tm) (marker-buffer tm)))
+              ((buffer-live-p buffer)))
+    (with-current-buffer buffer
+      (save-excursion
+        (goto-char (marker-position tm))
+        (not (bolp))))))
+
+(defun gptel--block-separator (info)
+  "Return the text that a block gptel opens now has to be preceded by.
+
+The value is a newline when the block's opening `#+begin_...' line
+would otherwise start in the middle of a line, and the empty string
+when it starts one already.
+
+A block that begins mid-line is not a block at all: Org reads
+`#+begin_...' only at the beginning of a line, so the text before it
+stays as the model wrote it, and the block's closing line, which gptel
+writes on a line of its own, is left as a stray `#+end_...' with no
+block to close -- read by Org as the end of whatever block is open
+there, or as text.  A model that begins reasoning after it has written
+some of its response is when this happens."
+  (cond
+   ((gptel--response-mid-line-p info) "\n")
+   ((and (not (plist-get info :tracking-marker)) gptel-mode
+         (not (string-suffix-p "\n" (gptel-response-prefix-string))))
+    "\n")
+   (t "")))
+
 (defun gptel--display-reasoning-stream (text info)
   "Show reasoning TEXT in an appropriate location.
 
@@ -2581,7 +2684,15 @@ for streaming responses only."
              (start-marker (plist-get info :position)))
         (with-current-buffer (marker-buffer start-marker)
           (if (eq text t)               ;end of stream
-              (progn
+              ;; The end of the reasoning stream closes the block gptel
+              ;; opened, and nothing else.  A backend can report the end of a
+              ;; reasoning block that gptel has no block for -- after a tool
+              ;; call inside the block, in a turn that reasoned without
+              ;; writing any of it, or at the end of a block already closed.
+              ;; Writing the closing line then leaves a stray
+              ;; `#+end_reasoning' in the response, which Org reads as the end
+              ;; of whatever block is open at that point.
+              (when (plist-get info :reasoning-open)
                 (gptel-curl--stream-insert-response
                  (concat (if (derived-mode-p 'org-mode)
                              "\n#+end_reasoning"
@@ -2590,6 +2701,7 @@ for streaming responses only."
                                        'keymap gptel--markdown-block-map))
                          gptel-response-separator)
                  info t)
+                (plist-put info :reasoning-open nil)
                 (ignore-errors          ;fold block
                   (save-excursion
                     (goto-char tracking-marker)
@@ -2599,21 +2711,21 @@ for streaming responses only."
                                  (org-cycle)))
                       (when (re-search-backward "^```" start-marker t)
                         (gptel-markdown-cycle-block))))))
-            (unless (and reasoning-marker tracking-marker
-                         (= reasoning-marker tracking-marker))
-              (let ((separator        ;Separate from response prefix if required
-                     (and (not tracking-marker) gptel-mode
-                          (not (string-suffix-p
-                                "\n" (gptel-response-prefix-string)))
-                          "\n")))
-                (gptel-curl--stream-insert-response
-                 (concat separator
-                         (if (derived-mode-p 'org-mode)
-                             "#+begin_reasoning\n"
-                           ;; TODO(reasoning) remove properties and strip instead
-                           (propertize "``` reasoning\n" 'gptel 'ignore
-                                       'keymap gptel--markdown-block-map)))
-                 info t)))
+            (unless (plist-get info :reasoning-open)
+              (gptel-curl--stream-insert-response
+               (concat (gptel--block-separator info)
+                       (if (derived-mode-p 'org-mode)
+                           "#+begin_reasoning\n"
+                         ;; TODO(reasoning) remove properties and strip instead
+                         (propertize "``` reasoning\n" 'gptel 'ignore
+                                     'keymap gptel--markdown-block-map)))
+               info t)
+              ;; gptel has written the block's opening line.  Until it writes
+              ;; the line that closes it, the block is open: it stays open
+              ;; across a tool call made inside it, and it is still open when
+              ;; the request ends without the reasoning stream ending, which
+              ;; is when `gptel--close-unterminated-blocks' closes it.
+              (plist-put info :reasoning-open t))
             (if (eq include 'ignore)
                 (progn
                   (add-text-properties
@@ -3174,6 +3286,41 @@ regexp, and carries nothing.  Elsewhere it has to stay `ignore', or
                          (list 'gptel 'ignore
                                'keymap gptel--markdown-block-map))))
 
+(defun gptel--tool-block-fold-drop-strays (tool-call)
+  "Remove the folds on TOOL-CALL's block that cut it up.
+
+A fold is a region the buffer's own mode hides, and the block's text is
+rewritten -- its header once a second, its body when the call returns
+-- by deleting the text and inserting its replacement.  A fold anchored
+in the text that was replaced is clamped by the edit instead of
+following it: it ends up starting inside the block or running past its
+end line, and it then hides a part of a line (the header's own call, or
+text that is not the block's) that no toggle of the block can restore.
+One such fold, of many in a row, is what makes a tool call read as a
+bare `#+begin_tool' and appear to vanish as its fold is toggled.
+
+What is kept is the block's own fold -- the body, ending at or before
+the end line -- and any fold that starts before the block, such as the
+fold of a reasoning block the call was made in: a fold that encloses
+the block is not the block's text being cut up."
+  (let ((header (plist-get tool-call :block-header))
+        (end (plist-get tool-call :block-end)))
+    (when (and (markerp header) (markerp end)
+               (eq (marker-buffer header) (current-buffer))
+               (marker-position header) (marker-position end))
+      (let ((h (marker-position header))
+            (e (marker-position end)))
+        (save-excursion
+          (goto-char h)
+          (let ((header-end (line-end-position)))
+            (dolist (ov (overlays-in h (min e (point-max))))
+              (when (overlay-get ov 'invisible)
+                (let ((start (overlay-start ov))
+                      (stop (overlay-end ov)))
+                  (when (or (and (> start h) (< start header-end))
+                            (and (>= start h) (< start e) (> stop e)))
+                    (delete-overlay ov)))))))))))
+
 (defun gptel--tool-block-rewrite-header (tool-call info &optional finished)
   "Rewrite the header line of TOOL-CALL's block in the current buffer.
 
@@ -3195,8 +3342,19 @@ call runs.  The call's own end is written by
       (save-restriction
         (widen)
         (goto-char (marker-position (plist-get tool-call :block-header)))
+        ;; Before the header is rewritten: a fold left in the text being
+        ;; replaced is what hides part of the new header line, see
+        ;; `gptel--tool-block-fold-drop-strays'.
+        (gptel--tool-block-fold-drop-strays tool-call)
         (let* ((beg (point))
-               (end (line-end-position))
+               ;; The header is one line, and one line is all this may
+               ;; rewrite.  If the line has lost the newline that ends it --
+               ;; the block's body was deleted, say -- then its end is past
+               ;; the body, and rewriting the line would take the body with
+               ;; it: the call would be gone from the transcript.
+               (end (min (line-end-position)
+                         (or (marker-position (plist-get tool-call :block-body))
+                             (point-max))))
                (text (gptel--tool-block-header-string tool-call info finished)))
           (unless (string= (buffer-substring-no-properties beg end)
                            (substring-no-properties text))
@@ -3257,9 +3415,19 @@ given up on, and its block will not be written to again."
         (save-restriction
           (widen)
           (let ((inhibit-read-only t))
+            ;; The body this replaces is what a fold in it is anchored in,
+            ;; see `gptel--tool-block-fold-drop-strays'.
+            (gptel--tool-block-fold-drop-strays tool-call)
             (goto-char (marker-position body-start))
+            ;; The body ends where its own marker says, and never past the
+            ;; block's end line: a body region that has grown over the end
+            ;; line -- the user's edits can move the markers -- would take
+            ;; `#+end_tool' with it, leaving a block that never closes.
             (delete-region (marker-position body-start)
-                           (marker-position body-end))
+                           (min (marker-position body-end)
+                                (or (marker-position
+                                     (plist-get tool-call :block-end))
+                                    (point-max))))
             (let ((beg (point)))
               (insert body)
               ;; As with the header, the gptel property is set rather than
@@ -3273,6 +3441,9 @@ given up on, and its block will not be written to again."
               (set-marker body-end (point))))))
       (plist-put tool-call :block-filled t)
       (gptel--fold-block-at (plist-get tool-call :block-end))
+      ;; And once more after folding: a fold that was there when the block
+      ;; was folded can be clamped by the toggle, not just by the rewrite.
+      (gptel--tool-block-fold-drop-strays tool-call)
       t)))
 
 (defun gptel--fold-block-at (pos)

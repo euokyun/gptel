@@ -2577,9 +2577,18 @@ a request ends: nothing will collect those results any more."
   ;; a second network request: gptel tests for the presence of these flags to
   ;; handle state transitions.  (NOTE: Don't add :uuid to this.)
   (let ((req-info (gptel-fsm-info fsm)))
-    (dolist (key '(:tool-result :tool-use :error :http-status :reasoning :tokens))
+    (dolist (key '(:tool-result :tool-use :error :http-status :reasoning :tokens
+                   :org-src-open))
       (when (plist-get req-info key)
         (plist-put req-info key nil)))
+    ;; `:org-src-open' describes the converter of the response being
+    ;; streamed, and every turn gets a converter of its own, so it is reset
+    ;; here: left in place after a turn that was not closed, it would say a
+    ;; block is open in a response that has not written a single line yet.
+    ;; `:reasoning-open' is not reset, and for the same reason as
+    ;; `:reasoning-block' below: a block that is still open in the buffer
+    ;; continues across the turns of a request, and the line that closes it
+    ;; is written once, at the end of the reasoning that opened it.
     ;; `:reasoning-block' is not in the list above, and deliberately so: a
     ;; model can keep reasoning across a tool call, so a block that is still
     ;; open (the value `in') has to stay open for the next turn.  But `done'
@@ -3892,7 +3901,21 @@ the response is inserted into the current buffer after point."
     (when (with-current-buffer (plist-get info :buffer)
             (and (derived-mode-p 'org-mode)
                  gptel-org-convert-response))
-      (plist-put info :transformer #'gptel--convert-markdown->org))
+      ;; The converter reports whether it left a source block open in the
+      ;; request state, so that a response cut off inside one is closed, see
+      ;; `gptel--close-unterminated-blocks'.  It is called with INFO for
+      ;; that, which the bare function symbol would not do.
+      ;;
+      ;; The key is added in place when it is not there yet: a caller holds
+      ;; the head of this plist, and `plist-put' on a key it does not have
+      ;; returns a new head, which would leave the FSM with the old one and
+      ;; the response unconverted.
+      (unless (plist-member info :transformer)
+        (let ((tail info))
+          (while (cdr tail) (setq tail (cdr tail)))
+          (setcdr tail (list :transformer nil))))
+      (plist-put info :transformer
+                 (lambda (str) (gptel--convert-markdown->org str info))))
     (plist-put info :callback callback)
     (when gptel-log-level               ;logging
       (when (eq gptel-log-level 'debug)

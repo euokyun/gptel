@@ -237,6 +237,13 @@ its body, by Org or by the next request."
           (cl-incf ends)))
       (and (> opens 0) (= opens ends)))))
 
+(defun gptel-tool-block-test-count (buffer regexp)
+  "Return how many lines of BUFFER match REGEXP."
+  (with-current-buffer buffer
+    (save-excursion
+      (goto-char (point-min))
+      (how-many regexp))))
+
 (defun gptel-tool-block-test-line-of (buffer needle)
   "Return the position of the beginning of BUFFER's line holding NEEDLE."
   (with-current-buffer buffer
@@ -570,6 +577,52 @@ given a result so nothing waits for one, and the block is balanced."
       (should-not (gptel--tool-call-running-p call))
       (should-not (buffer-local-value 'gptel--tool-blocks buf))
       (should-not (buffer-local-value 'gptel--tool-block-timer buf)))))
+
+(ert-deftest gptel-tool-block-test-call-in-reasoning-aborted ()
+  "A call made inside a reasoning block is closed, and so is the block.
+
+A model can call a tool while it is still reasoning: the call's block is
+inserted in the reasoning block, which stays open across it, so that the
+reasoning that arrives after the call continues the block the call was
+made in.  When a request is aborted in that state, both blocks are still
+open.  The call's block is closed by `gptel--close-tool-blocks' and the
+reasoning block by `gptel--close-unterminated-blocks', each once, and in
+that order -- a reasoning end line written first would close the block
+around the call's own block."
+  (gptel-tool-block-test-with-buffer nil
+    (let* ((tool (gptel-tool-block-test-tool
+                  "Slow" (lambda (_cb _path) nil) :async t :timeout 600))
+           (fsm (gptel-tool-block-test-fsm
+                 buf (list tool)
+                 (list (list :id "q1" :name "Slow" :args '(:path "p")))
+                 :error "the user aborted the request"
+                 :include-reasoning t
+                 :reasoning-block 'in))
+           (info (gptel-fsm-info fsm)))
+      ;; The reasoning comes first, as the filter delivers it: the block it
+      ;; opens is the one the call is made in.
+      (gptel-curl--stream-insert-response (cons 'reasoning "weighing it\n")
+                                          info)
+      (should (= 1 (gptel-tool-block-test-count buf "^#\\+begin_reasoning")))
+      (should (= 0 (gptel-tool-block-test-count buf "^#\\+end_tool")))
+      (gptel--handle-tool-use fsm)
+      (should (gptel--tool-call-running-p (car (plist-get info :tool-use))))
+      ;; The call's block goes in closed, end line and all: nothing closes
+      ;; it, what is still missing is its body and a header that has stopped
+      ;; counting.
+      (should (= 1 (gptel-tool-block-test-count buf "^#\\+begin_tool")))
+      (should (= 1 (gptel-tool-block-test-count buf "^#\\+end_tool")))
+      (gptel--fsm-transition fsm 'ABRT)
+      ;; One end line each, both written once: closing the reasoning block
+      ;; does not close the call's block again.
+      (should (= 1 (gptel-tool-block-test-count buf "^#\\+end_tool")))
+      (should (= 1 (gptel-tool-block-test-count buf "^#\\+end_reasoning")))
+      (should (gptel-tool-block-test-balanced-p buf))
+      ;; The call is inside the reasoning block, and the reasoning block's
+      ;; end line comes after the call's.
+      (let ((text (gptel-tool-block-test-text buf)))
+        (should (string-match-p "weighing it\n#\\+begin_tool" text))
+        (should (string-match-p "#\\+end_tool\n#\\+end_reasoning" text))))))
 
 (ert-deftest gptel-tool-block-test-request-timeout ()
   "A request that ran out of time says so in its calls' blocks.
@@ -1112,6 +1165,57 @@ the file holds."
       (gptel-tool-block-test-quit buf)
       (gptel-tool-block-test-quit visit)
       (delete-file file))))
+
+(ert-deftest gptel-tool-block-test-fold-drop-strays ()
+  "A fold left in a block's text is dropped, and the block's own fold kept.
+
+A block's header is rewritten once a second while its call runs, and
+its body when the call returns, by deleting the text and inserting the
+replacement.  An Org fold anchored in the deleted text is clamped by
+that edit instead of following it: it ends up starting inside the
+header line -- which then shows only `#+begin_tool', the rest of the
+line hidden -- or running past the block's end line, over text that is
+not the block's.  Neither can be undone by toggling the block, so both
+are dropped before the block is written to."
+  (gptel-tool-block-test-with-buffer nil
+    (let* ((tool (gptel-tool-block-test-tool
+                  "Sync" (lambda (path) (format "out %s" path))
+                  :async nil :timeout 30))
+           (fsm (gptel-tool-block-test-dispatch
+                 buf (list tool)
+                 (list (list :id "z1" :name "Sync" :args '(:path "p")))))
+           (info (gptel-fsm-info fsm))
+           (call (car (plist-get info :tool-use)))
+           (header (marker-position (plist-get call :block-header)))
+           (end (marker-position (plist-get call :block-end))))
+      (should (gptel-tool-block-test-balanced-p buf))
+      (with-current-buffer buf
+        ;; The block's own fold, made when the result was written in.
+        (let ((own (cl-find-if
+                    (lambda (ov)
+                      (and (overlay-get ov 'invisible)
+                           (= (overlay-start ov)
+                              (save-excursion (goto-char header)
+                                              (line-end-position)))))
+                    (overlays-in header end))))
+          (should own)
+          ;; Three strays: one starting inside the header line, one starting
+          ;; in the body and running past the end line, and a fold of a
+          ;; block around this one, which is not this block's text.
+          (let ((inner (make-overlay (+ header 3) (+ header 8)))
+                (outer (make-overlay (1- end) (min (point-max) (+ end 4))))
+                (around (make-overlay (point-min) (point-max))))
+            (overlay-put inner 'invisible t)
+            (overlay-put outer 'invisible t)
+            (overlay-put around 'invisible t)
+            (gptel--tool-block-fold-drop-strays call)
+            (should-not (overlay-buffer inner))
+            (should-not (overlay-buffer outer))
+            ;; A fold that encloses the block is not the block's to drop.
+            (should (overlay-buffer around))
+            ;; The block's own fold is not the block's text being cut up.
+            (should (overlay-buffer own))
+            (delete-overlay around)))))))
 
 (provide 'gptel-tool-block-test)
 

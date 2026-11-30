@@ -1329,37 +1329,68 @@ removed entirely."
     (delete-region beg (line-end-position))
     (insert (if (string-empty-p text) "" (concat "*" text "*")))))
 
+(defun gptel--org-src-open-record (info open)
+  "Record in INFO whether the response converter has a source block open.
+
+INFO is the request state, and OPEN says whether the converter wrote a
+`#+begin_src' line it has not closed.  What it records is what the
+request closes if it ends here, see `gptel--close-unterminated-blocks'.
+
+The key is added to INFO in place if it is not there yet: a caller
+holds the head of the plist, so the new head `plist-put' returns would
+be thrown away.  That is why this is not a plain `plist-put'."
+  (unless (plist-member info :org-src-open)
+    (let ((tail info))
+      (while (cdr tail) (setq tail (cdr tail)))
+      (setcdr tail (list :org-src-open nil))))
+  (plist-put info :org-src-open (and open t)))
+
 ;;;###autoload
-(defun gptel--convert-markdown->org (str)
+(defun gptel--convert-markdown->org (str &optional info)
   "Convert string STR from markdown to org markup.
 
 This is a very basic converter that handles only a few markup
-elements."
+elements.
+
+INFO, if non-nil, is the info plist of the request the text belongs
+to: its `:org-src-open' is set to say whether the converted text ends
+inside a source block, which is a block the request has to close if
+it ends here, see `gptel--close-unterminated-blocks'.  This is the
+converter of a response that arrives whole, see
+`gptel--url-get-response'; a streamed one reports the same thing as it
+goes, see `gptel--stream-convert-markdown->org'."
   (with-temp-buffer
-    (insert str)
-    (goto-char (point-min))
-    (while (re-search-forward "`+\\|\\*\\{1,2\\}\\|_\\|^#+" nil t)
-      (pcase (match-string 0)
-        ;; Handle backticks
-        ((and (guard (eq (char-before) ?`)) ticks)
-         (gptel--replace-source-marker (length ticks))
-         (save-match-data
-           (catch 'block-end
-             (while (search-forward ticks nil t)
-               (unless (or (eq (char-before (match-beginning 0)) ?`)
-                           (eq (char-after) ?`))
-                 (gptel--replace-source-marker (length ticks) 'end)
-                 (throw 'block-end nil))))))
-        ;; Handle headings
-        ((and (guard (eq (char-before) ?#)) heading)
-         (cond
-          ((looking-at "[[:space:]]")   ;Handle headings
-           (if (eq gptel-org-response-headings 'inline)
-               (gptel-org--inline-heading heading)
-             (delete-region (line-beginning-position) (point))
-             (insert (make-string (length heading) ?*))))
-          ((looking-at "\\+begin_src") ;Overeager LLM switched to using Org src blocks
-           (save-match-data (re-search-forward "^#\\+end_src" nil t)))))
+    (let ((src-open nil))
+      (insert str)
+      (goto-char (point-min))
+      (while (re-search-forward "`+\\|\\*\\{1,2\\}\\|_\\|^#+" nil t)
+        (pcase (match-string 0)
+          ;; Handle backticks
+          ((and (guard (eq (char-before) ?`)) ticks)
+           ;; Only a fence that became a source block is a block: inline
+           ;; code is written as "=", see `gptel--replace-source-marker'.
+           (when (gptel--replace-source-marker (length ticks))
+             (setq src-open t))
+           (save-match-data
+             (catch 'block-end
+               (while (search-forward ticks nil t)
+                 (unless (or (eq (char-before (match-beginning 0)) ?`)
+                             (eq (char-after) ?`))
+                   (when (gptel--replace-source-marker (length ticks) 'end)
+                     (setq src-open nil))
+                   (throw 'block-end nil))))))
+          ;; Handle headings
+          ((and (guard (eq (char-before) ?#)) heading)
+           (cond
+            ((looking-at "[[:space:]]") ;Handle headings
+             (if (eq gptel-org-response-headings 'inline)
+                 (gptel-org--inline-heading heading)
+               (delete-region (line-beginning-position) (point))
+               (insert (make-string (length heading) ?*))))
+            ((looking-at "\\+begin_src") ;Overeager LLM switched to using Org src blocks
+             (setq src-open t)
+             (when (save-match-data (re-search-forward "^#\\+end_src" nil t))
+               (setq src-open nil)))))
         ;; Handle emphasis
         ("**" (cond
                ;; ((looking-at "\\*\\(?:[[:word:]]\\|\s\\)")
@@ -1390,15 +1421,24 @@ elements."
                  (looking-at "\\(?:$\\|\\`\\)\n\\*[[:space:]]")))
            ;; Bullet point, replace with hyphen
            (delete-char -1) (insert "-"))))))
-    (when gptel-org-convert-tables
-      (gptel-org--convert-table-lines (point-min) 'final))
-    (buffer-string)))
+      (when gptel-org-convert-tables
+        (gptel-org--convert-table-lines (point-min) 'final))
+      (when info
+        (gptel--org-src-open-record info src-open))
+      (buffer-string))))
 
 (defun gptel--replace-source-marker (num-ticks &optional end)
   "Replace markdown style backticks with Org equivalents.
 
 NUM-TICKS is the number of backticks being replaced.  If END is
 true these are \"ending\" backticks.
+
+Return non-nil if a source block line was written, nil if the
+backticks were inline code, which is written as \"=\".  A fence only
+becomes a source block when it is exactly three backticks at the
+start of a line; anything else is inline code, and inline code that a
+cut-off response left open is not a block to be closed, see
+`gptel--close-unterminated-blocks'.
 
 This is intended for use in the markdown to org stream converter."
   (let ((from (match-beginning 0)))
@@ -1407,7 +1447,8 @@ This is intended for use in the markdown to org stream converter."
              (save-excursion (beginning-of-line)
                              (skip-chars-forward " \t")
                              (eq (point) from)))
-        (insert (if end "#+end_src" "#+begin_src "))
+        (prog1 t
+          (insert (if end "#+end_src" "#+begin_src ")))
       (insert "="))))
 
 ;;;###autoload
@@ -1425,9 +1466,18 @@ INFO, if non-nil, is the info plist of the request being streamed.
 The cleanup function for the converter's temporary buffer is added
 to its `:post' list, so that the buffer and the hook entry are
 freed when the request reaches a terminal state, even if no
-response was ever inserted."
+response was ever inserted.  INFO's `:org-src-open' is kept up to
+date as well, saying whether the converter is inside a source block
+after the last chunk: a block the stream did not close is closed by
+`gptel--close-unterminated-blocks' when the request ends."
   (letrec ((in-src-block nil)           ;explicit nil to address BUG #183
            (in-org-src-block nil)
+           ;; Whether a `#+begin_src' line that this converter wrote is still
+           ;; open.  It is not the same as `in-src-block', which is also set
+           ;; for inline code -- written as "=" -- while the backticks are
+           ;; unbalanced: only this says what the request has to close if the
+           ;; stream ends here, see `gptel--close-unterminated-blocks'.
+           (src-open nil)
            (temp-buf ; NOTE: Switch to `generate-new-buffer' after we drop Emacs 27.1
             (gptel--temp-buffer " *gptel-temp*"))
            (start-pt (make-marker))
@@ -1449,10 +1499,10 @@ response was ever inserted."
                 (remove-hook 'gptel-post-response-functions cleanup-fn)))))
     (add-hook 'gptel-post-response-functions cleanup-fn)
     (when info
+      ;; Extend INFO in place: the caller keeps the head of the plist, so a
+      ;; new one returned by `plist-put' would be thrown away.
       (if (plist-member info :post)
           (plist-put info :post (cons cleanup-fn (plist-get info :post)))
-        ;; Extend INFO in place: the caller keeps the head of the plist, so a
-        ;; new one returned by `plist-put' would be thrown away.
         (let ((tail info))
           (while (cdr tail) (setq tail (cdr tail)))
           (setcdr tail (list :post (list cleanup-fn))))))
@@ -1486,12 +1536,18 @@ response was ever inserted."
                     ;; Ticks balanced, end src block
                     ((= ticks 0)
                      (progn (setq in-src-block nil)
-                            (gptel--replace-source-marker ticks-total 'end)))
+                            (when (gptel--replace-source-marker
+                                   ticks-total 'end)
+                              (setq src-open nil))))
                     ;; Positive number of ticks, start an src block
                     ((and (> ticks 0) (not in-src-block))
                      (setq ticks-total ticks
                            in-src-block t)
-                     (gptel--replace-source-marker ticks-total))
+                     ;; Only a fence that became a source block is a block:
+                     ;; inline code is written as "=", and a response cut
+                     ;; off inside it leaves no block open.
+                     (when (gptel--replace-source-marker ticks-total)
+                       (setq src-open t)))
                     ;; Negative number of ticks or in a src block already,
                     ;; reset ticks
                     (t (setq ticks ticks-total)))))
@@ -1504,7 +1560,8 @@ response was ever inserted."
                       ((< (- (point-max) (point)) 8) ;not enough information to close Org src block
                        (setq noop-p t) (set-marker start-pt (match-beginning 0)))
                       ((looking-at "\\+end_src") ;Close Org src block
-                       (setq in-src-block nil in-org-src-block nil)))
+                       (setq in-src-block nil in-org-src-block nil
+                             src-open nil)))
                    ;; Otherwise check for Markdown headings, or for #+begin_src
                    (cond
                     ((eobp)       ; Not enough information about the heading yet
@@ -1525,7 +1582,7 @@ response was ever inserted."
                     ((< (- (point-max) (point)) 11) ;Not enough information to check if Org src block
                      (setq noop-p t) (set-marker start-pt (match-beginning 0)))
                     ((looking-at "\\+begin_src ") ;Overeager LLM switched to using Org src blocks
-                     (setq in-src-block t in-org-src-block t)))))
+                     (setq in-src-block t in-org-src-block t src-open t)))))
                 ;; Handle other chars: emphasis, bold and bullet items
                 ((and "**" (guard (not in-src-block)))
                  (cond
@@ -1567,10 +1624,21 @@ response was ever inserted."
               (set-marker start-pt
                           (if noop-p (min hold (marker-position start-pt)) hold))
               (setq noop-p t)))
-          (if noop-p
-              (buffer-substring (point) start-pt)
-            (prog1 (buffer-substring (point) (point-max))
-                   (set-marker start-pt (point-max)))))))))
+          (prog1
+              (if noop-p
+                  (buffer-substring (point) start-pt)
+                (prog1 (buffer-substring (point) (point-max))
+                       (set-marker start-pt (point-max))))
+            ;; Record whether a source block is still open after this
+            ;; chunk, for the request to close if it ends before the fence
+            ;; that would close it arrives, see
+            ;; `gptel--close-unterminated-blocks'.  Only the converter can
+            ;; say this: the same `#+begin_src' line in the buffer may be a
+            ;; converted fence, a block the model wrote, or text the model
+            ;; wrote about Org, and only the first two are blocks whose end
+            ;; the converter knows to wait for.
+            (when info
+              (gptel--org-src-open-record info src-open))))))))
 
 (provide 'gptel-org)
 ;;; gptel-org.el ends here
