@@ -2782,6 +2782,15 @@ allows, so these were used instead: "
       clamped ", ")
      ".]")))
 
+(defvar gptel--current-tool-call nil
+  "The tool call plist of the tool function that is running.
+
+Bound around the call to a tool's function, and nil elsewhere.  A tool
+that shows the call while it runs reads its own display from here:
+`:progress-handle' is what its progress SETUP returned, see
+`gptel--tool-progress-alist', and `:block-body' is where the call's
+block gives it to draw, nil when the call has no block.")
+
 (cl-defun gptel--call-tool (tool-spec arg-values deliver &optional tool-call)
   "Call TOOL-SPEC with ARG-VALUES, delivering the outcome to DELIVER.
 
@@ -2818,7 +2827,8 @@ The call is limited in time by the :timeout recorded on TOOL-CALL, see
 
 The timer is cancelled on every path, including when the request is
 aborted, see `gptel--cancel-tool-timers'."
-  (let* ((name (gptel-tool-name tool-spec))
+  (let* ((gptel--current-tool-call tool-call)
+         (name (gptel-tool-name tool-spec))
          (timeout (if tool-call
                       (plist-get tool-call :timeout)
                     ;; Called without the call plist, e.g. by a caller that

@@ -3237,6 +3237,10 @@ block itself.
 The block is complete once the body is in, so this is where it is
 folded, see `gptel--fold-block-at': the call has returned, or has been
 given up on, and its block will not be written to again."
+  ;; Before the body is rewritten: a display the tool made of the running
+  ;; call is anchored in the body that is about to be replaced, see
+  ;; `gptel--tool-progress-alist'.
+  (gptel--tool-progress-teardown tool-call)
   (when (and tool-call
              (gptel--tool-block-intact-p tool-call)
              (gptel--tool-block-end-p tool-call))
@@ -3300,6 +3304,81 @@ a block that Org already holds folded does not repair that."
               (org-cycle)))
         (when (looking-at-p "^```")
           (gptel-markdown-cycle-block 'fold))))))
+
+(defvar gptel--tool-progress-alist nil
+  "Alist mapping tool names to functions that show a running call.
+
+Each key is a tool name (string) and value is a list of one or two
+functions, (SETUP . TEARDOWN), the same shape as
+`gptel--tool-preview-alist', which see.
+
+A tool call is shown in a tool call block from the moment it is
+dispatched, see `gptel--insert-tool-block'.  A tool whose calls change
+while they run -- a sub-agent that reports what it is doing, say --
+has a display of its own for that, and two displays of one call would
+be one too many.  Registering the tool here is what says so: the block
+becomes the container of the display rather than a second copy of it.
+
+SETUP is called with the tool call plist and the request INFO before
+the tool runs, and returns a handle for the display it made --
+typically an overlay.  The position the block gives it to draw at is
+the call's `:block-body', nil when the call has no block, and a block
+whose call has a progress display is left unfolded while the call runs,
+so that the display is visible.  The call is what
+`gptel--current-tool-call' is bound to while the tool function runs, so
+a tool whose display has to be updated from its own callbacks reaches
+it as (plist-get gptel--current-tool-call :progress-handle).
+
+TEARDOWN is called with that handle when the call returns, is
+abandoned, or its block goes from the buffer.
+
+Note: This tool progress API is currently experimental.")
+
+(defun gptel--tool-progress-functions (tool-call info)
+  "Return the progress functions of TOOL-CALL's tool, from INFO.
+
+These are the (SETUP . TEARDOWN) registered for the tool in
+`gptel--tool-progress-alist', or nil for a tool that has none, or that
+gptel does not know."
+  (when-let* ((tool (gptel--tool-block-tool-spec tool-call info)))
+    (cdr (assoc (gptel-tool-name tool) gptel--tool-progress-alist))))
+
+(defun gptel--tool-progress-setup (tool-call info)
+  "Let TOOL-CALL's tool show the call while it runs, from INFO.
+
+Nothing is done for a tool that has no progress functions, or for a
+call whose display has been made already: this runs again before every
+turn of a request, and once more as each call of a confirmed message
+starts, see `gptel--insert-tool-blocks'."
+  (when (and (not (plist-member tool-call :progress-handle))
+             (gptel--tool-progress-functions tool-call info))
+    (pcase-let ((`(,setup ,teardown)
+                 (gptel--tool-progress-functions tool-call info)))
+      ;; Recorded before SETUP runs: a setup that signals must not be called
+      ;; again on the next turn, and the handle -- if it made one -- is still
+      ;; removed when the call is over.
+      (plist-put tool-call :progress-teardown teardown)
+      (let ((handle (when (functionp setup)
+                      (with-demoted-errors "gptel: tool progress setup: %S"
+                        (funcall setup tool-call info)))))
+        (plist-put tool-call :progress-handle handle)
+        handle))))
+
+(defun gptel--tool-progress-teardown (tool-call)
+  "Remove the display TOOL-CALL's tool made of it while it ran.
+
+Called when the call is over, whatever became of it, and when its
+block goes from the buffer: a display anchored in a block that is no
+longer there shows at whatever position the deletion left it at.  This
+is safe to call more than once, and for a call that never had a
+display."
+  (when-let* ((teardown (plist-get tool-call :progress-teardown))
+              (handle (plist-get tool-call :progress-handle)))
+    (plist-put tool-call :progress-handle nil)
+    (plist-put tool-call :progress-teardown nil)
+    (when (functionp teardown)
+      (with-demoted-errors "gptel: tool progress teardown: %S"
+        (funcall teardown handle)))))
 
 (defun gptel--insert-tool-block (tool-call info)
   "Insert an empty tool call block for TOOL-CALL into INFO's response buffer.
@@ -3392,8 +3471,13 @@ be shown in the buffer anyway."
                 (gptel--tool-block-schedule)
                 ;; A running call takes one line unless the reader opens it:
                 ;; its body is the call, see
-                ;; `gptel--tool-block-call-body-string'.
-                (when gptel-tool-block-fold
+                ;; `gptel--tool-block-call-body-string'.  The block of a call
+                ;; whose tool shows it while it runs stays open: its body is
+                ;; where that display goes, and a fold would hide it, see
+                ;; `gptel--tool-progress-alist'.
+                (when (and gptel-tool-block-fold
+                           (not (gptel--tool-progress-functions
+                                 tool-call info)))
                   (gptel--fold-block-at block-end))
                 t))))))))
 
@@ -3414,6 +3498,14 @@ second for as long as the call does.  Return the number of blocks left."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (setq gptel--tool-block-timer nil)
+      ;; A display the tool made of a call that has returned, or whose block
+      ;; is gone from the buffer, is removed before the call is dropped: what
+      ;; it was anchored to is no longer there, or is the result block's
+      ;; business now, see `gptel--tool-progress-alist'.
+      (dolist (tool-call gptel--tool-blocks)
+        (unless (and (gptel--tool-call-running-p tool-call)
+                     (gptel--tool-block-intact-p tool-call))
+          (gptel--tool-progress-teardown tool-call)))
       (setq gptel--tool-blocks
             (cl-remove-if-not
              (lambda (tool-call)
@@ -3520,7 +3612,9 @@ The block of a call is normally already in the buffer, inserted when
 the call was dispatched, see `gptel--insert-tool-block': its header is
 finished off with the duration and its body is filled in.  When the
 block is gone -- the user deleted it, or the buffer was reverted -- the
-block is inserted whole, as it used to be.
+block is inserted whole, as it used to be.  A tool that shows its
+running call itself has no block to fill in, see
+`gptel--tool-progress-alist', and its block is written whole as well.
 
 Either way the block is complete when this returns, so this is also
 where it ends up folded, see `gptel--fold-block-at'."
@@ -3857,6 +3951,12 @@ redirected to another buffer, see `gptel--handle-pre-insert'."
                               (plist-get info :buffer))))
         (when (buffer-live-p buffer)
           (with-current-buffer buffer
+            ;; Nothing of this request's calls is running any more, so a
+            ;; display a tool made of one goes with them -- including a call
+            ;; that had no block, and whose result is therefore not written
+            ;; into one, see `gptel--tool-progress-alist'.
+            (dolist (tool-call calls)
+              (gptel--tool-progress-teardown tool-call))
             (setq gptel--tool-blocks
                   (cl-remove-if (lambda (tool-call) (memq tool-call calls))
                                 gptel--tool-blocks))
@@ -3877,6 +3977,12 @@ block is already in the buffer is left alone.  INFO is the
          (inserted (cl-loop for tool-call in running
                             when (gptel--insert-tool-block tool-call info)
                             count 1)))
+    ;; A tool that shows its own running call draws in the block that was just
+    ;; inserted, or where it can when the call has none, see
+    ;; `gptel--tool-progress-alist'.  This is the last moment before the tool
+    ;; runs, so a synchronous one is drawn while it runs rather than after.
+    (dolist (tool-call running)
+      (gptel--tool-progress-setup tool-call info))
     (if (null running)
         ;; No block of this request is left to tick, whether the request is
         ;; over or is about to go on to another turn.
