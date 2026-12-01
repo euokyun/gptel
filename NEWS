@@ -45,6 +45,40 @@
 
 ** New features and UI changes
 
+- New option ~gptel-org-align-tables~, non-nil by default: whether to
+  align the Org tables in a finished response with ~org-table-align~.
+  The Markdown to Org converter only makes the table *valid* -- it
+  deletes the delimiter row and adds the missing outer pipes -- since a
+  table cannot be aligned before its last row has arrived, and a
+  streaming response is read-only.  Once the response is complete, the
+  tables it contains are aligned.  Tables that were in the buffer
+  before the response, that run past its end, and that are inside a
+  block are left alone.
+
+- A streamed response no longer loses the text it ends with.  A
+  response transformer withholds the last line of a chunk when it cannot
+  be converted whole -- a table row with the rest of it missing is a row
+  with a hole in it -- and had no way to hand it over when the stream
+  ended, so a response whose last line was a table row lost that row.
+  It now reports what it is holding back in the request state's
+  ~:stream-finish~, which ~gptel-curl--stream-insert-response~ calls when
+  the stream of the turn is over.  A response that is aborted or fails
+  still drops the partial line: there is no more of it coming, and half
+  a row is not a row.
+
+- New variable ~gptel-response-status~, bound while the post-response
+  hooks run, saying how the response ended: ~completed~, ~error~,
+  ~aborted~, or nil for a caller that does not say.  A hook function
+  that only makes sense for a finished response can check it, instead of
+  relying on the weaker contract that the response bounds are empty when
+  there is no response.
+
+- A function in ~gptel-post-response-functions~ that signals no longer
+  stops the rest of the hook, or the ~gptel-autosave~ that follows it:
+  each function is called on its own, and a failure is reported rather
+  than propagated.  By the time the hook runs the request is over, so
+  there is nothing to retry.
+
 - New option ~gptel-autosave~ to save a chat buffer after each
   response: nil (never), ~file~ (save the buffer's visited file) or
   ~temp-file~ (save a copy to a temporary file; not implemented yet).
@@ -347,6 +381,19 @@
   buffers for all supported MIME types.
 
 ** Notable bug fixes
+
+- A streamed response no longer loses the line it ends with.  The
+  Markdown to Org converter withholds a trailing partial line, since it
+  cannot know whether it is a table row or prose until the rest of it
+  arrives, and the end of the stream -- which is what says that no more
+  is coming -- was not handled, so the withheld text was never emitted.
+  A response that ended with a table therefore lost its last row.
+
+- The tables in a finished Org response are aligned, see
+  ~gptel-org-align-tables~.  The converter only made them valid Org
+  table text, and the alignment that ~org-table-align~ does was left to
+  the user, who could not do it while the response was arriving: the
+  response is read-only until it is complete.
 
 - A reasoning block that the model begins after it has already written
   some of its response now starts on a line of its own, and the closing
