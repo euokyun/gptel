@@ -1079,6 +1079,24 @@ Later plists in the sequence take precedence over earlier ones."
         (setq rtn (plist-put rtn p v))))
     rtn))
 
+(defun gptel--info-put! (info prop value)
+  "Set PROP to VALUE in the request state plist INFO, in place.
+
+Return VALUE.  This is `plist-put' for a plist whose head the caller
+holds and cannot reassign: the request state is passed around by
+value, and `plist-put' on a key the plist does not have yet returns a
+new head, which the caller would throw away.  Adding the key at the
+tail instead modifies the list the caller is holding.
+
+Use this only for keys that may be absent; `plist-put' on a key INFO
+already has modifies it in place and is enough."
+  (if (plist-member info prop)
+      (plist-put info prop value)
+    (let ((tail info))
+      (while (cdr tail) (setq tail (cdr tail)))
+      (setcdr tail (list prop value))))
+  value)
+
 ;; MAYBE: Can be generalized to gptel--combine-plists, taking a "combiner"
 ;; function and default-value as arguments.
 (defun gptel--sum-plists (&rest plists)
@@ -3906,16 +3924,15 @@ the response is inserted into the current buffer after point."
       ;; `gptel--close-unterminated-blocks'.  It is called with INFO for
       ;; that, which the bare function symbol would not do.
       ;;
+      ;; It also sets the request state's `:stream-finish', which is how the
+      ;; text it withholds as incomplete is emitted when the stream ends.
+      ;;
       ;; The key is added in place when it is not there yet: a caller holds
       ;; the head of this plist, and `plist-put' on a key it does not have
       ;; returns a new head, which would leave the FSM with the old one and
       ;; the response unconverted.
-      (unless (plist-member info :transformer)
-        (let ((tail info))
-          (while (cdr tail) (setq tail (cdr tail)))
-          (setcdr tail (list :transformer nil))))
-      (plist-put info :transformer
-                 (lambda (str) (gptel--convert-markdown->org str info))))
+      (gptel--info-put! info :transformer
+                        (lambda (str) (gptel--convert-markdown->org str info))))
     (plist-put info :callback callback)
     (when gptel-log-level               ;logging
       (when (eq gptel-log-level 'debug)

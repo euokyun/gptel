@@ -2563,11 +2563,31 @@ Optional RAW disables text properties and transformation."
 INFO is a mutable plist containing information relevant to this buffer.
 See `gptel--url-get-response' for details.
 
-Optional RAW disables text properties and transformation."
+Optional RAW disables text properties and transformation.
+
+RESPONSE is a string of response text, or one of the markers the
+request itself uses: `t' when the stream of this turn is over, which
+emits the text the response transformer withheld as incomplete, see
+`gptel--stream-convert-markdown->org'; a `(reasoning . TEXT)' pair;
+or a `(tool-call . CALLS)' / `(tool-result . RESULTS)' pair."
   ;; As in `gptel--insert-response': gptel writes through the read-only lock
   ;; it puts on a streaming response, and its own writes are not undo steps.
   (gptel--response-write info (lambda ()
     (pcase response
+    (`t
+     ;; The stream of this turn is over: emit what the transformer withheld
+     ;; because it could not be emitted whole, and let it go through the
+     ;; normal insertion path -- locked, marked, tracked -- like any chunk.
+     ;;
+     ;; A converter that withholds nothing has no `:stream-finish' to call,
+     ;; and one that has emitted everything returns an empty string.  The
+     ;; re-entry is what keeps this a single insertion path: a second one
+     ;; here would have to repeat the locking, the response properties and
+     ;; the tracking marker, and would drift from the first.
+     (when-let* ((finish (plist-get info :stream-finish))
+                 (rest (funcall finish))
+                 ((not (string-empty-p rest))))
+       (gptel-curl--stream-insert-response rest info raw)))
     ((pred stringp)
      (let ((start-marker (plist-get info :position))
            (tracking-marker (plist-get info :tracking-marker))

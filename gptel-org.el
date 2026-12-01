@@ -1337,14 +1337,10 @@ INFO is the request state, and OPEN says whether the converter wrote a
 `#+begin_src' line it has not closed.  What it records is what the
 request closes if it ends here, see `gptel--close-unterminated-blocks'.
 
-The key is added to INFO in place if it is not there yet: a caller
-holds the head of the plist, so the new head `plist-put' returns would
-be thrown away.  That is why this is not a plain `plist-put'."
-  (unless (plist-member info :org-src-open)
-    (let ((tail info))
-      (while (cdr tail) (setq tail (cdr tail)))
-      (setcdr tail (list :org-src-open nil))))
-  (plist-put info :org-src-open (and open t)))
+The key may not be in INFO yet, and a caller holds the head of the
+plist, so this goes through `gptel--info-put!' rather than a plain
+`plist-put'."
+  (gptel--info-put! info :org-src-open (and open t)))
 
 ;;;###autoload
 (defun gptel--convert-markdown->org (str &optional info)
@@ -1470,7 +1466,15 @@ freed when the request reaches a terminal state, even if no
 response was ever inserted.  INFO's `:org-src-open' is kept up to
 date as well, saying whether the converter is inside a source block
 after the last chunk: a block the stream did not close is closed by
-`gptel--close-unterminated-blocks' when the request ends."
+`gptel--close-unterminated-blocks' when the request ends.
+
+INFO's `:stream-finish' is set as well: a function of no arguments
+that returns the text this converter is still holding back, which it
+does when the stream ends, see `gptel-curl--stream-insert-response'.
+A chunk that ends in the middle of a construct cannot be emitted as
+it is -- a half-written table row would be a row with a hole in it --
+so the converter withholds it until the rest arrives, and this is how
+it hands it over when no more will."
   (letrec ((in-src-block nil)           ;explicit nil to address BUG #183
            (in-org-src-block nil)
            ;; Whether a `#+begin_src' line that this converter wrote is still
@@ -1497,16 +1501,33 @@ after the last chunk: a block the stream did not close is closed by
                 (when (buffer-live-p (get-buffer temp-buf))
                   (kill-buffer temp-buf))
                 (set-marker start-pt nil)
-                (remove-hook 'gptel-post-response-functions cleanup-fn)))))
+                (remove-hook 'gptel-post-response-functions cleanup-fn))))
+           ;; What the converter is still holding back, if anything, when the
+           ;; stream ends.  `start-pt' is the position up to which output has
+           ;; been emitted: the chunk converter below moves it to the end of
+           ;; what it emits, or leaves it where the withheld text starts.
+           ;; Emitting from there is therefore what finishing means, and
+           ;; doing it twice emits nothing the second time.
+           (finish-fn
+            (lambda ()
+              (when (buffer-live-p (get-buffer temp-buf))
+                (with-current-buffer (get-buffer temp-buf)
+                  ;; The last line is complete now: convert it, then emit it.
+                  (when gptel-org-convert-tables
+                    (gptel-org--convert-table-lines
+                     (or (marker-position start-pt) (point-min)) 'final))
+                  (let ((from (or (marker-position start-pt) (point-min))))
+                    (prog1 (buffer-substring from (point-max))
+                      (set-marker start-pt (point-max)))))))))
     (add-hook 'gptel-post-response-functions cleanup-fn)
     (when info
       ;; Extend INFO in place: the caller keeps the head of the plist, so a
       ;; new one returned by `plist-put' would be thrown away.
-      (if (plist-member info :post)
-          (plist-put info :post (cons cleanup-fn (plist-get info :post)))
-        (let ((tail info))
-          (while (cdr tail) (setq tail (cdr tail)))
-          (setcdr tail (list :post (list cleanup-fn))))))
+      (gptel--info-put! info :post (cons cleanup-fn (plist-get info :post)))
+      ;; What the request emits, and how it says the stream is over, are the
+      ;; converter's business: only it knows what it withheld.  See
+      ;; `gptel-curl--stream-insert-response'.
+      (gptel--info-put! info :stream-finish finish-fn))
     (lambda (str)
       (let ((noop-p) (ticks 0))
         (with-current-buffer (get-buffer temp-buf)
