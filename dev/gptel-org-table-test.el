@@ -306,6 +306,39 @@ response's."
      (gptel-ott-done info)
      (should (string-match-p "^| A | B |$" (gptel-ott-text))))))
 
+(ert-deftest gptel-org-table-test-aligns-after-block-text ()
+  "Block markers that are only text do not stop later tables aligning.
+
+A session file is full of them: inside an example, inside a source
+block, in the middle of a tool call's arguments.  Counting them by hand
+makes the count drift by one where a marker is text rather than a block,
+and once it does, every later line of the buffer looks like the inside
+of a block.  Org tells the two apart, so a row is a row where
+`org-at-table-p' says it is."
+  (gptel-ott-with-buffer
+   (goto-char (point-max))
+   ;; An example block containing an unmatched block marker as text: a
+   ;; counter that does not know what an example block is now thinks the
+   ;; rest of the buffer is inside a block.
+   (insert "#+begin_example\n#+begin_reasoning\n#+end_example\n\n")
+   (let ((info (gptel-ott-info buf)))
+     (gptel-ott-send '("| A | B |\n|---|---|\n| 1 | 22 |\n") info 'finish)
+     (gptel-ott-done info)
+     (should (equal (gptel-ott-response) "| A |  B |\n| 1 | 22 |\n")))))
+
+(ert-deftest gptel-org-table-test-aligns-past-a-tool-block ()
+  "A table after a tool call's block is aligned.
+
+Tool call blocks are special blocks, not code: a table after one is a
+table, and a table inside one is one too."
+  (gptel-ott-with-buffer
+   (let ((info (gptel-ott-info buf)))
+     (gptel-ott-send '("#+begin_tool (Read :path \"p\")\nresult\n#+end_tool\n\n\
+| A | B |\n|---|---|\n| 1 | 22 |\n")
+                     info 'finish)
+     (gptel-ott-done info)
+     (should (string-match-p "^| 1 | 22 |$" (gptel-ott-text))))))
+
 (ert-deftest gptel-org-table-test-skips-table-past-the-response ()
   "A table that runs past the end of the response is not aligned."
   (gptel-ott-with-buffer

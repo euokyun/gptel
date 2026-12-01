@@ -1667,8 +1667,6 @@ it hands it over when no more will."
             (when info
               (gptel--org-src-open-record info src-open))))))))
 
-;;;###autoload
-
 ;;; Aligning the tables of a finished response
 ;; The converter makes a Markdown table into valid Org table text with
 ;; ragged columns, and leaves the aligning to the user (see
@@ -1682,10 +1680,19 @@ it hands it over when no more will."
 ;; `gptel-post-response-functions', which sees the whole response, unlocked
 ;; and separated, and runs before the functions that read or display it.
 ;;
-;; What is aligned is only what the response owns: a table that was in the
-;; buffer before it, one that runs past its end, and one inside a block are
-;; not text gptel wrote, and aligning them would be editing the user's
-;; buffer behind their back.
+;; What is aligned is only what the response owns.  A table that was in the
+;; buffer before the response is the user's, and one that runs past its end
+;; is not only the response's.
+;;
+;; "Is this a table" is `org-at-table-p''s question, not a regexp's: a line
+;; that starts with a pipe is a row only where Org says the buffer has a
+;; table there, and Org knows about blocks.  Counting block markers by hand
+;; looks like it would say the same thing and does not -- the same markers
+;; are plain text inside a source block, inside an example, and in the
+;; middle of a tool call's arguments -- and a session file is full of them.
+;; One marker out of place makes every later line look like block contents,
+;; which is how a table aligner that counts them stops aligning anything at
+;; all, partway down a buffer.
 
 (defcustom gptel-org-align-tables t
   "Whether to align the tables in a finished Org response.
@@ -1695,27 +1702,11 @@ see `gptel-org-convert-tables'.  With this on, gptel aligns them with
 `org-table-align' once the response is complete.
 
 Only the tables in the response are aligned.  A table that was in the
-buffer before the response, one that runs past the end of the
-response, and one inside a block are left alone."
+buffer before the response, and one that runs past the end of the
+response, are left alone, and so is anything Org does not see as a
+table -- a row of pipes inside a source block, say."
   :group 'gptel
   :type 'boolean)
-
-(defun gptel-org--inside-block-p (pos)
-  "Return non-nil if POS is inside an Org block.
-
-Blocks are counted from the beginning of the buffer, so the answer does
-not depend on how much of the buffer the caller has already seen.  A
-block nested inside another counts as inside its parent: the answer is
-only used to leave text alone, and text inside any block is text this
-must not touch."
-  (save-excursion
-    (goto-char (point-min))
-    (let ((depth 0))
-      (while (re-search-forward "^[ \t]*#\\+\\(begin\\|end\\)_" pos t)
-        (setq depth (if (equal (match-string 1) "begin")
-                        (1+ depth)
-                        (max 0 (1- depth)))))
-      (> depth 0))))
 
 (defun gptel-org--row-properties (beg end)
   "Return the response properties of the lines between BEG and END.
@@ -1808,7 +1799,7 @@ response see the aligned text."
         (goto-char beg)
         (while (re-search-forward "^[ \t]*|" end t)
           (let ((pos (match-beginning 0)))
-            (if (not (and (org-at-table-p)
+            (if (not (and (org-at-table-p) ;the only authority on this
                           ;; A table the response did not start is the
                           ;; user's, and one that runs past the response
                           ;; is not only the response's: neither is ours
@@ -1820,13 +1811,14 @@ response see the aligned text."
                           ;; after the last `|', and the newline after it
                           ;; is the separator's, but the row is the
                           ;; table's -- and the table is the response's.
-                          (<= (org-table-end) (1+ end))
-                          (not (gptel-org--inside-block-p pos))))
+                          (<= (org-table-end) (1+ end))))
                 (goto-char (1+ pos))
               (gptel-org--align-table)
               (goto-char (min end (org-table-end))))))))))
 
 (add-hook 'gptel-post-response-functions #'gptel-org--align-response-tables -90)
+
+;;;###autoload
 (defun gptel-org-fold-blocks ()
   "Fold every block in the buffer that has no block around it.
 
