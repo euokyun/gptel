@@ -3202,11 +3202,20 @@ be injected into a conversation that is no longer being continued."
     (gptel--fsm-transition fsm)))
 
 (defun gptel--handle-post (fsm)
-  "Run cleanup for `gptel-request' with FSM."
+  "Run cleanup for `gptel-request' with FSM.
+
+The `:post' functions of the request are run one at a time, so that one
+that signals cannot stop the others.  This runs in a terminal state
+handler, where a failure can be reported but not retried, and where the
+rest of the handler -- the next function in the handler list, and the
+terminal state itself -- must still be reached."
   (gptel--stop-tool-blocks (gptel-fsm-info fsm))
   (when-let* ((info (gptel-fsm-info fsm))
               (post (plist-get info :post)))
-    (mapc (lambda (f) (funcall f info)) post)))
+    (mapc (lambda (f)
+            (with-demoted-errors "gptel: post-request function failed: %S"
+              (funcall f info)))
+          post)))
 
 ;;;; State machine predicates
 ;; Predicates used to find the next state to transition to, see
