@@ -1910,6 +1910,7 @@ Other Emacs clients for LLMs prescribe the format of the interaction (a comint s
 | =gptel-org-auto-enable=           | Turn on gptel-mode in a session file when it is visited |
 | =gptel-org-convert-response=      | Convert Markdown responses to Org markup                |
 | =gptel-org-convert-tables=        | Convert Markdown tables in responses to Org tables      |
+| =gptel-org-align-tables=          | Align the Org tables in a finished response             |
 | =gptel-org-response-headings=     | How to convert Markdown headings in responses to Org    |
 | =gptel-org-restore-coding-system= | Coding system to re-read a session file with, or nil    |
 | =gptel-org-so-long-action=        | The so-long action for session buffers, or nil          |

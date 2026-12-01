@@ -41,6 +41,7 @@
 (defvar gptel-temperature)
 (defvar gptel-max-tokens)
 (defvar gptel--link-type-cache)
+(defvar gptel--tool-block-property)
 (defvar gptel--preset)
 (defvar so-long-action)                 ;so-long.el, Emacs 27+
 (defvar so-long-action-alist)
@@ -211,7 +212,8 @@ Markdown, see `gptel-org-convert-response'.
 
 Markdown table delimiter rows are deleted and rows that are
 missing their outer pipes get them, so that the table is valid Org
-table syntax.  The columns are not aligned, see `org-table-align'."
+table syntax.  The columns are aligned when the response is
+complete, see `gptel-org-align-tables'."
   :group 'gptel
   :type 'boolean)
 
@@ -1163,8 +1165,11 @@ libraries happen to be loaded by then."
 ;; Markdown tables.  A Markdown pipe table is never valid Org table text: the
 ;; delimiter row (|---|:--:|) is a junk row in Org, and rows are only required
 ;; to have outer pipes in Org.  The converters below delete the delimiter row
-;; and add the missing outer pipes.  They do not align columns -- `org-table-align'
-;; is the user's business -- so the result is only *valid* Org table text.
+;; and add the missing outer pipes.  They do not align columns -- a table
+;; cannot be aligned until its last row has arrived, and the response is
+;; read-only until it is complete -- so the result is only *valid* Org table
+;; text, and it is aligned once the response is finished, see
+;; `gptel-org--align-response-tables'.
 ;;
 ;; Both converters share one line-oriented pass,
 ;; `gptel-org--convert-table-lines', and the same deliberately textual
@@ -1663,6 +1668,165 @@ it hands it over when no more will."
               (gptel--org-src-open-record info src-open))))))))
 
 ;;;###autoload
+
+;;; Aligning the tables of a finished response
+;; The converter makes a Markdown table into valid Org table text with
+;; ragged columns, and leaves the aligning to the user (see
+;; `gptel-org-convert-tables').  Aligning it is gptel's business once the
+;; response is complete: nobody wants to press `C-c C-c' on every table a
+;; model writes.
+;;
+;; Not while the text streams, though.  A table cannot be aligned until
+;; its last row has arrived, since the column widths are the widest cell's,
+;; and the response is read-only while it arrives.  So this runs on
+;; `gptel-post-response-functions', which sees the whole response, unlocked
+;; and separated, and runs before the functions that read or display it.
+;;
+;; What is aligned is only what the response owns: a table that was in the
+;; buffer before it, one that runs past its end, and one inside a block are
+;; not text gptel wrote, and aligning them would be editing the user's
+;; buffer behind their back.
+
+(defcustom gptel-org-align-tables t
+  "Whether to align the tables in a finished Org response.
+
+The Markdown to Org converter makes valid but unaligned Org tables,
+see `gptel-org-convert-tables'.  With this on, gptel aligns them with
+`org-table-align' once the response is complete.
+
+Only the tables in the response are aligned.  A table that was in the
+buffer before the response, one that runs past the end of the
+response, and one inside a block are left alone."
+  :group 'gptel
+  :type 'boolean)
+
+(defun gptel-org--inside-block-p (pos)
+  "Return non-nil if POS is inside an Org block.
+
+Blocks are counted from the beginning of the buffer, so the answer does
+not depend on how much of the buffer the caller has already seen.  A
+block nested inside another counts as inside its parent: the answer is
+only used to leave text alone, and text inside any block is text this
+must not touch."
+  (save-excursion
+    (goto-char (point-min))
+    (let ((depth 0))
+      (while (re-search-forward "^[ \t]*#\\+\\(begin\\|end\\)_" pos t)
+        (setq depth (if (equal (match-string 1) "begin")
+                        (1+ depth)
+                        (max 0 (1- depth)))))
+      (> depth 0))))
+
+(defun gptel-org--row-properties (beg end)
+  "Return the response properties of the lines between BEG and END.
+
+The value is a list, one entry per line, of (POS GPTEL TOOL-BLOCK):
+the position the line starts at, and the values of the properties that
+say the line is part of a response, and of a tool call's block.  Both
+are nil for a line that is not response text.
+
+Only these two are recorded.  They are the properties gptel reads back
+-- `gptel--get-response-bounds' walks a response by the first, and a
+tool call's block is found by the second -- while the others on a line,
+faces and the display properties of a table, are recomputed by
+font-lock from the text itself."
+  (save-excursion
+    (goto-char beg)
+    (let (rows)
+      (while (< (point) end)
+        (push (list (point)
+                    (get-text-property (point) 'gptel)
+                    (get-text-property (point) gptel--tool-block-property))
+              rows)
+        (forward-line 1))
+      (nreverse rows))))
+
+(defun gptel-org--restore-row-properties (pos gptel tool-block)
+  "Mark the line starting at POS as GPTEL and TOOL-BLOCK say.
+
+`gptel--inherit-stickiness' is what marks new response text, and this
+puts back what it would have put on the line: the value, and the
+`front-sticky' entry that keeps the marking from spreading backwards.
+
+The line's newline is marked too.  A row that `org-table-align' rewrote
+is inserted as a line of its own, newline included, so the newline is
+part of what was lost -- and a response has to be one unbroken run of
+marked text, since that is how gptel finds its bounds: an unmarked
+newline ends the response there."
+  (save-excursion
+    (goto-char pos)
+    (let ((end (min (point-max) (1+ (line-end-position)))))
+      (when gptel
+        (add-text-properties pos end `(gptel ,gptel front-sticky (gptel))))
+      (when tool-block
+        (add-text-properties pos end (list gptel--tool-block-property tool-block))))))
+
+(defun gptel-org--align-table ()
+  "Align the table at point, keeping gptel's properties on its rows.
+
+`org-table-align' rewrites a row by inserting the aligned row and
+deleting the one it replaces, so the new row has none of the properties
+of the old.  The rows are put back in order, which needs the number of
+rows to be unchanged: `org-table-align' does not add or remove rows, but
+the text it aligns is not ours to assume things about, so a table whose
+row count changed is left alone unless every row had the same
+properties to begin with -- in which case there is nothing to tell apart
+and every new row can have them."
+  (let* ((beg (org-table-begin))
+         (before (gptel-org--row-properties beg (org-table-end)))
+         (inhibit-read-only t))
+    (org-table-align)
+    (let ((after (gptel-org--row-properties beg (org-table-end))))
+      (cond
+       ((= (length before) (length after))
+        (cl-loop for (nil gptel tool) in before
+                 for (pos nil nil) in after
+                 do (gptel-org--restore-row-properties pos gptel tool)))
+       ((null (cdr before))             ;a one-row table, nothing to tell apart
+        (pcase-let ((`(,_ ,gptel ,tool) (car before)))
+          (dolist (row after)
+            (gptel-org--restore-row-properties (car row) gptel tool))))
+       ((cl-every (lambda (row) (equal (cdr row) (cdar before))) before)
+        (pcase-let ((`(,_ ,gptel ,tool) (car before)))
+          (dolist (row after)
+            (gptel-org--restore-row-properties (car row) gptel tool))))))))
+
+(defun gptel-org--align-response-tables (beg end)
+  "Align the Org tables in the response between BEG and END.
+
+This is a `gptel-post-response-functions' function, see
+`gptel-org-align-tables'.  It is added at a depth that runs it before
+the rest of the hook, so that the functions that read or display the
+response see the aligned text."
+  (when (and gptel-org-align-tables
+             (derived-mode-p 'org-mode)
+             (integerp beg) (integerp end) (< beg end)
+             (not buffer-read-only))
+    (save-excursion
+      (save-restriction
+        (widen)
+        (goto-char beg)
+        (while (re-search-forward "^[ \t]*|" end t)
+          (let ((pos (match-beginning 0)))
+            (if (not (and (org-at-table-p)
+                          ;; A table the response did not start is the
+                          ;; user's, and one that runs past the response
+                          ;; is not only the response's: neither is ours
+                          ;; to re-align.
+                          (>= (org-table-begin) beg)
+                          ;; The one character of slack is the newline
+                          ;; that ends the table's last row when the
+                          ;; response ends there: the response text stops
+                          ;; after the last `|', and the newline after it
+                          ;; is the separator's, but the row is the
+                          ;; table's -- and the table is the response's.
+                          (<= (org-table-end) (1+ end))
+                          (not (gptel-org--inside-block-p pos))))
+                (goto-char (1+ pos))
+              (gptel-org--align-table)
+              (goto-char (min end (org-table-end))))))))))
+
+(add-hook 'gptel-post-response-functions #'gptel-org--align-response-tables -90)
 (defun gptel-org-fold-blocks ()
   "Fold every block in the buffer that has no block around it.
 
