@@ -508,7 +508,12 @@ The tool call's block is folded while the call runs; when the reasoning
 stream ends, gptel folds the block the call was made in, and that fold
 covers the inner one.  Org then holds a single fold whose boundaries are
 the reasoning block's -- not a chain of folds whose boundaries are the
-inner blocks'.  Opening it shows the call whole."
+inner blocks'.  Opening it shows the call whole.
+
+A block that is inside a fold is folded by folding the enclosing fold
+again, and never by toggling the inner block: a toggle first removes the
+folds in the block's range, which is the enclosing fold itself, so the
+enclosing block would be left open with only the inner one folded."
   (gptel-cbt-with-buffer
    (let* ((info (gptel-cbt-info buf :include-reasoning t))
           (call (list :id "n1" :name "Bash" :args '(:command "ls")
@@ -524,11 +529,66 @@ inner blocks'.  Opening it shows the call whole."
      ;; No fold starts inside a line: a fold that does hides part of a
      ;; header, and no toggle of the block restores it.
      (should-not (gptel-cbt-stray-folds))
+     ;; The fold is the block's own: it begins at the end of the opening
+     ;; line and ends at the end of the closing line, which is what Org
+     ;; folds for a block and what TAB on the block toggles.
+     (let* ((fold (car (gptel-cbt-folds)))
+            (beg (car fold)) (end (cdr fold)))
+       (should (= beg (save-excursion
+                        (goto-char (point-min))
+                        (search-forward "#+begin_reasoning")
+                        (line-end-position))))
+       (should (= end (save-excursion
+                        (goto-char (point-min))
+                        (search-forward "#+end_reasoning")
+                        (line-end-position))))
+       ;; And Org agrees that the block is folded there.
+       (should (org-fold-folded-p (1+ beg) 'block)))
      ;; Opening it shows the call, header and body.
      (goto-char (point-min))
      (search-forward "#+end_reasoning")
      (org-fold-hide-block-toggle)
      (should (gptel-cbt-has "#+begin_tool (Bash :command \"ls\")\n"))
+     (should (gptel-cbt-has "out\n\n#+end_tool")))))
+
+(ert-deftest gptel-close-blocks-test-fold-survives-stale-cache ()
+  "Folding does not depend on Org having re-parsed the buffer.
+
+A running call's header line is rewritten in place, without the buffer's
+change hooks, and the rewrite can change the line's length.  Org's
+element cache can then be out of date, and anything that asks Org where
+a block is gets an answer that is off by however much the line grew.
+gptel folds a tool call block from the block's own markers instead, so
+the fold lands where the text is, whatever the cache says."
+  (gptel-cbt-with-buffer
+   (let* ((info (gptel-cbt-info buf :include-reasoning t))
+          (call (list :id "s1" :name "Bash" :args '(:command "ls")
+                      :started (float-time))))
+     (gptel-cbt-reason "weighing it\n" info)
+     (gptel--insert-tool-block call info)
+     (gptel-cbt-reason-end info)
+     ;; Let the header grow by a character, as the clock does when the count
+     ;; goes from one digit to two.  The rewrite is the real one, which asks
+     ;; no change hooks to run; warm the cache first, so that it is the stale
+     ;; one that is in use afterwards.
+     (goto-char (marker-position (plist-get call :block-header)))
+     (org-element-at-point)
+     (plist-put call :started (- (float-time) 10))
+     (gptel--tool-block-rewrite-header call info)
+     ;; The line is a character longer now, and Org was not told.
+     (should (gptel-cbt-has "10/600s"))
+     (gptel--tool-block-fill
+      call (gptel--tool-block-body-string "Bash" '(:command "ls") "s1"
+                                          "out\n")
+      info)
+     ;; One fold, the reasoning block's, with the inner block inside it.
+     (should (= 1 (length (gptel-cbt-folds))))
+     (should-not (gptel-cbt-stray-folds))
+     ;; Opening it shows the call, whole.
+     (goto-char (point-min))
+     (search-forward "#+end_reasoning")
+     (org-fold-hide-block-toggle)
+     (should (gptel-cbt-has "#+begin_tool (Bash :command \"ls\")"))
      (should (gptel-cbt-has "out\n\n#+end_tool")))))
 
 (ert-deftest gptel-close-blocks-test-fold-does-not-edit ()

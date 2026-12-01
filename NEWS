@@ -89,6 +89,17 @@
   a long deliberation to one line.  Set it to nil to leave reasoning
   blocks open.
 
+- Blocks are folded with ~org-fold-region~ over the range gptel wrote
+  for them -- the end of the opening line to the end of the closing line
+  -- rather than by toggling the block at point.  Toggling is what Org
+  offers, but it first removes the folds in the block's range to make
+  its own, so toggling a block that is inside a folded block takes the
+  enclosing fold with it and leaves the enclosing block open.  It also
+  asks Org where the block is, and Org's answer can be out of date while
+  a running call's header line is rewritten.  Neither can happen now: a
+  block gptel folds is folded over the text it knows it wrote, and a
+  block that is inside a fold folds that fold again, which merges them.
+
 - Folded blocks in a gptel buffer are folded one fold each: gptel
   arranges for ~org-fold-hide-block-all~ to fold only the outermost
   blocks in a buffer it writes in.  A gptel response nests its blocks --
