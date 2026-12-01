@@ -1698,6 +1698,13 @@ In dedicated chat buffers: you can additionally customize =gptel-prompt-prefix-a
 
 For more custom formatting, use =gptel-pre-response-hook= and =gptel-post-response-functions=.
 
+Functions in =gptel-post-response-functions= are called with the start
+and end positions of the response, and can tell how the request ended
+from =gptel-response-status= (=completed=, =error= or =aborted=).  They
+run even for a request that failed, so a function that needs a whole
+response should check it.  A function that signals does not stop the
+rest of the hook.
+
 #+html: </details>
 #+html: <details><summary>
 **** How does gptel distinguish between user prompts and LLM responses?

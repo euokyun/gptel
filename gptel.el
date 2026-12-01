@@ -262,9 +262,71 @@ end positions.
 
 Note: this hook runs even if the request fails.  In this case the
 response beginning and end positions are both the cursor position
-at the time of the request."
+at the time of the request.  A function that has nothing to do with
+a half-received response can check `gptel-response-status' instead."
   :type 'hook
   :group 'gptel)
+
+(defvar gptel-response-status nil
+  "How the response described to the post-response hooks ended.
+
+Bound while `gptel-post-response-functions' and a request's `:post'
+functions run, to one of
+
+  `completed'  the response arrived in full,
+  `error'      the request failed, and the response is the text that
+               arrived before it did,
+  `aborted'    the user, a limit or a cancelled tool stopped it,
+  nil          some other caller, which does not say.
+
+It is a variable rather than a third argument because the hook is
+called with two: adding one would break every function already in
+it, and the value only means something to a function that asks for
+it.")
+
+(defun gptel--run-post-response-functions (info status)
+  "Run the post-response hooks for INFO's response, which ended as STATUS.
+
+STATUS is bound to `gptel-response-status' while they run, see there.
+INFO's `:post' functions run first, then `gptel-post-response-functions'
+with the response bounds.
+
+Each function is called on its own, and one that signals does not stop
+the others: by the time these run the request is over, so a failure
+here can be reported but not retried, and a broken function in the
+hook -- a table aligner that met a table it cannot parse, say -- must
+not cost the user the rest of the hook, or the autosave that follows
+it.
+
+The hooks run in the visible window when the buffer has one, so that
+they can move `window-point', see BUG #269.  The caller makes sure the
+buffer is live."
+  (let* ((start (plist-get info :position))
+         (end (or (plist-get info :tracking-marker) start))
+         ;; The response is in the buffer its start marker is in, which is
+         ;; not `:buffer' when that one was read-only and the response went
+         ;; to a buffer of its own, see `gptel--handle-pre-insert'.
+         (buffer (or (and (markerp start) (marker-buffer start))
+                     (plist-get info :buffer)))
+         (beg (and (markerp start) (marker-position start)))
+         (fin (and (markerp end) (marker-position end)))
+         (gptel-response-status status)
+         (run (lambda ()
+                (mapc (lambda (f)
+                        (with-demoted-errors
+                            "gptel: post-response function failed: %S"
+                          (funcall f info)))
+                      (plist-get info :post))
+                (run-hook-wrapped
+                 'gptel-post-response-functions
+                 (lambda (fn)
+                   (with-demoted-errors
+                       "gptel: post-response function failed: %S"
+                     (funcall fn beg fin))
+                   nil)))))
+    (if-let* ((window (get-buffer-window buffer 'visible)))
+        (with-selected-window window (funcall run))
+      (with-current-buffer buffer (funcall run)))))
 
 (add-hook 'gptel-post-response-functions 'pulse-momentary-highlight-region 70)
 
@@ -1891,17 +1953,7 @@ No state transition here since that's handled by the process sentinels."
             (gptel--update-token-usage (plist-get info :tokens)
                                        (plist-get info :tokens-full)))))
       ;; Run hook in visible window to set window-point, BUG #269
-      (if-let* ((gptel-window (get-buffer-window gptel-buffer 'visible)))
-          (with-selected-window gptel-window
-            (mapc (lambda (f) (funcall f info)) (plist-get info :post))
-            (run-hook-with-args
-             'gptel-post-response-functions
-             (marker-position start-marker) (marker-position tracking-marker)))
-        (with-current-buffer gptel-buffer
-          (mapc (lambda (f) (funcall f info)) (plist-get info :post))
-          (run-hook-with-args
-           'gptel-post-response-functions
-           (marker-position start-marker) (marker-position tracking-marker))))
+      (gptel--run-post-response-functions info 'completed)
       ;; Only a completed response is saved: `gptel--handle-error' and
       ;; `gptel--handle-abort' run the hook above too, and saving half a
       ;; conversation there is not what `gptel-autosave' is for.
@@ -1924,9 +1976,6 @@ hooks to run there."
               ;; the error is then only recorded, not reported.
               ((buffer-live-p gptel-buffer)))
     (let* ((status (plist-get info :status))
-           (start-marker (plist-get info :position))
-           (tracking-marker (or (plist-get info :tracking-marker)
-                                start-marker))
            (backend-name
             (gptel-backend-name
              (buffer-local-value 'gptel-backend gptel-buffer))))
@@ -1940,17 +1989,7 @@ hooks to run there."
         (when-let* ((error-msg (plist-get error-data :message)))
           (message "%s error: (%s) %s" backend-name status
                    (string-trim (gptel--to-string error-msg)))))
-      (if-let* ((gptel-window (get-buffer-window gptel-buffer 'visible)))
-          (with-selected-window gptel-window
-            (mapc (lambda (f) (funcall f info)) (plist-get info :post))
-            (run-hook-with-args
-             'gptel-post-response-functions
-             (marker-position start-marker) (marker-position tracking-marker)))
-        (with-current-buffer gptel-buffer
-          (mapc (lambda (f) (funcall f info)) (plist-get info :post))
-          (run-hook-with-args
-           'gptel-post-response-functions
-           (marker-position start-marker) (marker-position tracking-marker))))
+      (gptel--run-post-response-functions info 'error)
       (with-current-buffer gptel-buffer
         (when gptel-mode
           (gptel--update-status (format " Error: %s" status) 'error)
@@ -1967,22 +2006,10 @@ no status line to update and no hooks to run in it."
               (gptel-buffer (plist-get info :buffer))
               ;; The user may have killed the buffer while the request ran.
               ((buffer-live-p gptel-buffer))
-              (start-marker (plist-get info :position))
-              (tracking-marker (or (plist-get info :tracking-marker)
-                                   start-marker)))
+              ((plist-get info :position)))
     (gptel--close-unterminated-blocks info)
     (gptel--response-unlock info)
-    (if-let* ((gptel-window (get-buffer-window gptel-buffer 'visible)))
-        (with-selected-window gptel-window
-          (mapc (lambda (f) (funcall f info)) (plist-get info :post))
-          (run-hook-with-args
-           'gptel-post-response-functions
-           (marker-position start-marker) (marker-position tracking-marker)))
-      (with-current-buffer gptel-buffer
-        (mapc (lambda (f) (funcall f info)) (plist-get info :post))
-        (run-hook-with-args
-         'gptel-post-response-functions
-         (marker-position start-marker) (marker-position tracking-marker))))
+    (gptel--run-post-response-functions info 'aborted)
     (with-current-buffer gptel-buffer
       (when gptel-mode
         (gptel--update-status  " Abort" 'error)
